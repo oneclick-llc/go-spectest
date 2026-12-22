@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -128,7 +129,7 @@ func buildPublishedSteps(res StepResult) []ExportedStep {
 			Kind:   "then",
 			Text:   fmt.Sprintf("Kafka `%s`", rec.Topic),
 			Kafka:  rec.Topic,
-			Data:   []any{payload},
+			Data:   []any{SanitizeValue(payload)},
 			Shapes: []map[string]string{ComputeShape(payload)},
 		})
 	}
@@ -165,7 +166,15 @@ func buildOutboundHTTPSteps[Env any](checks []Check[Env], res StepResult) []Expo
 		}
 		if len(rec.Body) > 0 {
 			body := decodeExportPayload(rec.Body)
-			step.Data = body
+			if isFormContentTypeHeader(rec.Header) {
+				if s, ok := body.(string); ok {
+					step.Data = sanitizeRawQuery(s)
+				} else {
+					step.Data = SanitizeValue(body)
+				}
+			} else {
+				step.Data = SanitizeValue(body)
+			}
 			if shape := ComputeShape(body); len(shape) > 0 {
 				step.Shapes = []map[string]string{shape}
 			}
@@ -207,8 +216,18 @@ func buildWhenHTTPStep[Env any](req Request[Env]) ExportedStep {
 	if len(req.Headers) > 0 {
 		data["headers"] = SanitizeHeaders(req.Headers)
 	}
+	var rawBody any
 	if req.Body != "" {
-		data["body"] = decodeExportString(req.Body)
+		rawBody = decodeExportString(req.Body)
+		if isFormContentType(req.Headers) {
+			if s, ok := rawBody.(string); ok {
+				data["body"] = sanitizeRawQuery(s)
+			} else {
+				data["body"] = SanitizeValue(rawBody)
+			}
+		} else {
+			data["body"] = SanitizeValue(rawBody)
+		}
 	}
 
 	endpoint := method + " " + path
@@ -222,7 +241,7 @@ func buildWhenHTTPStep[Env any](req Request[Env]) ExportedStep {
 		step.Data = nil
 	}
 	var shaped any = params
-	switch body := data["body"].(type) {
+	switch body := rawBody.(type) {
 	case map[string]any, []any:
 		shaped = body
 	}
@@ -242,8 +261,8 @@ func buildThenHTTPStep(meaning string, res StepResult) ExportedStep {
 	step.Text = fmt.Sprintf("HTTP %d — %s", status, meaning)
 	if len(res.Body) > 0 {
 		if val, err := decodeJSONNumber(res.Body); err == nil {
-			step.Data = val
-			if shape := ComputeShape(step.Data); len(shape) > 0 {
+			step.Data = SanitizeValue(val)
+			if shape := ComputeShape(val); len(shape) > 0 {
 				step.Shapes = []map[string]string{shape}
 			}
 		}
@@ -265,7 +284,7 @@ func buildWhenKafkaStep[Env any](req Request[Env]) ExportedStep {
 			payload = decodeExportPayload(raw)
 		}
 		shapes = append(shapes, ComputeShape(payload))
-		payloads = append(payloads, payload)
+		payloads = append(payloads, SanitizeValue(payload))
 	}
 
 	text := fmt.Sprintf("Kafka `%s`", req.Topic)
@@ -334,4 +353,25 @@ func queryParamsMap(values url.Values) map[string]any {
 		}
 	}
 	return params
+}
+
+func isFormContentType(headers KV) bool {
+	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Type") {
+			return hasFormMediaType(v)
+		}
+	}
+	return false
+}
+
+func isFormContentTypeHeader(headers http.Header) bool {
+	if headers == nil {
+		return false
+	}
+	return hasFormMediaType(headers.Get("Content-Type"))
+}
+
+func hasFormMediaType(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), "application/x-www-form-urlencoded")
 }

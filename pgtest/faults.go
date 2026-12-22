@@ -108,6 +108,9 @@ var (
 
 // FaultPoolConfig clones base's pool configuration and applies optional fault injection:
 //   - failure == spectest.FailureUnavailable sets a dialer returning ECONNREFUSED
+//   - failure == spectest.FailureTimeout leaves dialing unchanged so callers can combine
+//     the pool with LockTableTimeout to simulate query deadlines (or override DialFunc
+//     directly when simulating connection-level timeouts such as readiness probes)
 //   - queryError == true redirects search_path to pg_catalog so application queries fail
 //   - tracer attaches a pgx.QueryTracer (and AcquireTracer if implemented on the pool config)
 func FaultPoolConfig(base *pgxpool.Pool, failure spectest.DependencyFailure, queryError bool, tracer pgx.QueryTracer) *pgxpool.Config {

@@ -82,6 +82,16 @@ func TestOpenRequiresDatabaseURLAndValidPrefix(t *testing.T) {
 			t.Errorf("expected prefix error for %q", bad)
 		}
 	}
+
+	// Non-positive MaxConns fails fast before connecting.
+	for _, bad := range []int32{0, -1} {
+		if _, err := pgtest.Open(context.Background(), "unit", nil,
+			pgtest.WithBaseURL("postgres://localhost:5432/db"),
+			pgtest.WithMaxConns(bad),
+		); err == nil {
+			t.Errorf("expected error for WithMaxConns(%d)", bad)
+		}
+	}
 }
 
 func TestTruncateRejectsForeignSchema(t *testing.T) {
@@ -112,8 +122,11 @@ func TestIntegrationSchemaAndFaults(t *testing.T) {
 		return err
 	}
 
-	s := pgtest.ForTest(t, "pgtest", migrate)
+	s := pgtest.ForTest(t, "pgtest", migrate, pgtest.WithMaxConns(8))
 	ctx := t.Context()
+	if got := s.Pool.Config().MaxConns; got != 8 {
+		t.Fatalf("Schema.Pool.Config().MaxConns = %d, want 8", got)
+	}
 
 	if _, err := s.Pool.Exec(ctx, `INSERT INTO items (code) VALUES ('ok')`); err != nil {
 		t.Fatalf("insert failed: %v", err)

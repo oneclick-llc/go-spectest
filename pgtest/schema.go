@@ -21,8 +21,10 @@ import (
 const maxPGIdentifierBytes = 63
 
 type openConfig struct {
-	baseURL string
-	tracer  pgx.QueryTracer
+	baseURL     string
+	tracer      pgx.QueryTracer
+	maxConns    int32
+	hasMaxConns bool
 }
 
 // Option customizes Schema creation in Open and ForTest.
@@ -42,6 +44,15 @@ func WithTracer(tracer pgx.QueryTracer) Option {
 	}
 }
 
+// WithMaxConns sets pgxpool.Config.MaxConns on the opened Schema.Pool.
+// Must be positive (> 0); non-positive values cause Open to return an error.
+func WithMaxConns(n int32) Option {
+	return func(c *openConfig) {
+		c.maxConns = n
+		c.hasMaxConns = true
+	}
+}
+
 // Schema represents an isolated PostgreSQL schema and its connection pool.
 type Schema struct {
 	Name  string
@@ -57,6 +68,9 @@ func Open(ctx context.Context, prefix string, migrateFn func(ctx context.Context
 	oc := openConfig{}
 	for _, opt := range opts {
 		opt(&oc)
+	}
+	if oc.hasMaxConns && oc.maxConns <= 0 {
+		return nil, fmt.Errorf("invalid maxConns %d: must be positive", oc.maxConns)
 	}
 	base := oc.baseURL
 	if base == "" {
@@ -108,6 +122,9 @@ func Open(ctx context.Context, prefix string, migrateFn func(ctx context.Context
 
 	if oc.tracer != nil {
 		cfg.ConnConfig.Tracer = oc.tracer
+	}
+	if oc.hasMaxConns {
+		cfg.MaxConns = oc.maxConns
 	}
 	s.Pool, err = pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

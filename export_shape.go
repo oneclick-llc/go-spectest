@@ -16,6 +16,7 @@ var sensitiveHeaderSubstrings = []string{
 	"cookie",
 	"secret",
 	"apikey",
+	"password",
 }
 
 var sensitiveQuerySubstrings = []string{
@@ -26,6 +27,15 @@ var sensitiveQuerySubstrings = []string{
 	"secret",
 	"apikey",
 	"password",
+}
+
+var sensitiveFieldSubstrings = []string{
+	"authorization",
+	"token",
+	"password",
+	"secret",
+	"apikey",
+	"privatekey",
 }
 
 var headerNormalizer = strings.NewReplacer("-", "", "_", "")
@@ -116,6 +126,81 @@ func SanitizeHeaders(headers map[string]string) map[string]string {
 
 func isSensitiveHeader(name string) bool {
 	return containsSensitiveSubstring(name, sensitiveHeaderSubstrings)
+}
+
+func isSensitiveField(name string) bool {
+	return containsSensitiveSubstring(name, sensitiveFieldSubstrings)
+}
+
+// SanitizeValue returns a copy of v with values under sensitive JSON field names
+// (token, authorization, password, secret, api_key, private_key) redacted
+// recursively. Structured Go values (structs, typed maps/slices) are normalized
+// via JSON so json struct tags are inspected consistently while preserving
+// integer precision via json.Number.
+func SanitizeValue(v any) any {
+	if v == nil {
+		return nil
+	}
+	switch v.(type) {
+	case string, bool, json.Number,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64:
+		return v
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	normalized, err := decodeJSONNumber(raw)
+	if err != nil {
+		return v
+	}
+	return sanitizeNormalized(normalized)
+}
+
+func sanitizeNormalized(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if isSensitiveField(k) {
+				out[k] = redactAllValues(val)
+				continue
+			}
+			out[k] = sanitizeNormalized(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = sanitizeNormalized(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func redactAllValues(v any) any {
+	switch x := v.(type) {
+	case nil, bool:
+		return x
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactAllValues(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = redactAllValues(val)
+		}
+		return out
+	default:
+		return redactedExportMarker
+	}
 }
 
 func isSensitiveQueryKey(rawKey string) bool {
