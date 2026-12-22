@@ -185,16 +185,24 @@ func buildWhenHTTPStep[Env any](req Request[Env]) ExportedStep {
 	method := strings.ToUpper(req.Method)
 	path := req.URI
 	params := make(map[string]any)
+	var rawQuery string
 
 	if u, err := url.Parse(req.URI); err == nil {
 		if u.Path != "" {
 			path = u.Path
 		}
-		params = queryParamsMap(u.Query())
+		parsed, qerr := url.ParseQuery(u.RawQuery)
+		params = queryParamsMap(parsed)
+		if qerr != nil && u.RawQuery != "" {
+			rawQuery = sanitizeRawQuery(u.RawQuery)
+		}
 	}
 	data := make(map[string]any)
 	if len(params) > 0 {
 		data["params"] = params
+	}
+	if rawQuery != "" {
+		data["raw_query"] = rawQuery
 	}
 	if len(req.Headers) > 0 {
 		data["headers"] = SanitizeHeaders(req.Headers)
@@ -306,8 +314,21 @@ func decodeExportString(raw string) any {
 func queryParamsMap(values url.Values) map[string]any {
 	params := make(map[string]any, len(values))
 	for k, vals := range values {
+		sensitive := isSensitiveQueryKey(k)
 		if len(vals) == 1 {
-			params[k] = vals[0]
+			if sensitive {
+				params[k] = redactedExportMarker
+			} else {
+				params[k] = vals[0]
+			}
+			continue
+		}
+		if sensitive {
+			redacted := make([]string, len(vals))
+			for i := range redacted {
+				redacted[i] = redactedExportMarker
+			}
+			params[k] = redacted
 		} else {
 			params[k] = vals
 		}

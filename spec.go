@@ -120,7 +120,7 @@ func (b *B[Env]) GivenFunc(desc string, fn func(context.Context, *Env) error) {
 func (b *B[Env]) GivenTime(t time.Time) {
 	utc := t.UTC()
 	b.spec.Setups = append(b.spec.Setups, Setup[Env]{
-		Desc:      fmt.Sprintf("service clock is fixed to %s", utc.Format(time.RFC3339)),
+		Desc:      fmt.Sprintf("service clock is fixed to %s", utc.Format(time.RFC3339Nano)),
 		fixedTime: &utc,
 	})
 }

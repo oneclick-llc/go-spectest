@@ -3,6 +3,7 @@ package spectest
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
 	"strings"
 )
 
@@ -15,6 +16,16 @@ var sensitiveHeaderSubstrings = []string{
 	"cookie",
 	"secret",
 	"apikey",
+}
+
+var sensitiveQuerySubstrings = []string{
+	"session",
+	"authorization",
+	"token",
+	"cookie",
+	"secret",
+	"apikey",
+	"password",
 }
 
 var headerNormalizer = strings.NewReplacer("-", "", "_", "")
@@ -104,11 +115,68 @@ func SanitizeHeaders(headers map[string]string) map[string]string {
 }
 
 func isSensitiveHeader(name string) bool {
+	return containsSensitiveSubstring(name, sensitiveHeaderSubstrings)
+}
+
+func isSensitiveQueryKey(rawKey string) bool {
+	if containsSensitiveSubstring(rawKey, sensitiveQuerySubstrings) {
+		return true
+	}
+	if unescaped, err := url.QueryUnescape(rawKey); err == nil && unescaped != rawKey {
+		return containsSensitiveSubstring(unescaped, sensitiveQuerySubstrings)
+	}
+	return false
+}
+
+func containsSensitiveSubstring(name string, substrings []string) bool {
 	normalized := headerNormalizer.Replace(strings.ToLower(name))
-	for _, sub := range sensitiveHeaderSubstrings {
+	for _, sub := range substrings {
 		if strings.Contains(normalized, sub) {
 			return true
 		}
 	}
 	return false
+}
+
+// sanitizeRawQuery redacts values of sensitive query parameters while preserving
+// non-sensitive malformed segments verbatim for export diagnostics.
+func sanitizeRawQuery(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	parts := strings.Split(raw, "&")
+	for i, part := range parts {
+		parts[i] = sanitizeRawQuerySegment(part)
+	}
+	return strings.Join(parts, "&")
+}
+
+func sanitizeRawQuerySegment(seg string) string {
+	if !strings.Contains(seg, ";") {
+		sanitized, _ := sanitizeRawQueryPair(seg)
+		return sanitized
+	}
+	sub := strings.Split(seg, ";")
+	redactedPrev := false
+	for i, part := range sub {
+		if !strings.Contains(part, "=") {
+			if redactedPrev && part != "" {
+				sub[i] = redactedExportMarker
+			}
+			continue
+		}
+		sub[i], redactedPrev = sanitizeRawQueryPair(part)
+	}
+	return strings.Join(sub, ";")
+}
+
+func sanitizeRawQueryPair(pair string) (string, bool) {
+	k, _, hasEq := strings.Cut(pair, "=")
+	if !hasEq {
+		return pair, false
+	}
+	if isSensitiveQueryKey(k) {
+		return k + "=" + redactedExportMarker, true
+	}
+	return pair, false
 }

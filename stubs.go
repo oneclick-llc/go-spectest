@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"sync"
 	"time"
@@ -17,6 +18,20 @@ const (
 	FailureUnavailable
 	FailureTimeout
 )
+
+// String returns a human-readable name for the dependency failure mode.
+func (f DependencyFailure) String() string {
+	switch f {
+	case FailureNone:
+		return "none"
+	case FailureUnavailable:
+		return "unavailable"
+	case FailureTimeout:
+		return "timeout"
+	default:
+		return fmt.Sprintf("DependencyFailure(%d)", f)
+	}
+}
 
 // ErrDependencyUnavailable is returned by DependencyError(FailureUnavailable).
 var ErrDependencyUnavailable = errors.New("dependency unavailable")
