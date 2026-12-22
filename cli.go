@@ -218,20 +218,62 @@ func printMismatch(out io.Writer, p palette, err error) {
 	if err == nil {
 		return
 	}
-	if group, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, cause := range group.Unwrap() {
+	if causes, ok := pureJoinCauses(err); ok {
+		for _, cause := range causes {
 			printMismatch(out, p, cause)
 		}
 		return
 	}
 	marker := detailIndent + p.red("✗")
-	var mismatch Mismatch
-	if errors.As(err, &mismatch) {
-		fmt.Fprintf(out, "%s %s: %s %s, %s %s\n",
-			marker, mismatch.Subject, p.dim("want"), mismatch.Want, p.dim("got"), mismatch.Got)
-		return
+	if !hasMultipleCauses(err) {
+		var mismatch Mismatch
+		if errors.As(err, &mismatch) {
+			fmt.Fprintf(out, "%s %s: %s %s, %s %s\n",
+				marker, mismatch.Subject, p.dim("want"), mismatch.Want, p.dim("got"), mismatch.Got)
+			return
+		}
 	}
 	fmt.Fprintln(out, marker+" "+strings.ReplaceAll(err.Error(), "\n", "\n"+detailIndent+stepIndent))
+}
+
+func pureJoinCauses(err error) ([]error, bool) {
+	group, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return nil, false
+	}
+	causes := group.Unwrap()
+	var lines []string
+	for _, c := range causes {
+		if c != nil {
+			lines = append(lines, c.Error())
+		}
+	}
+	if len(lines) == 0 || err.Error() != strings.Join(lines, "\n") {
+		return nil, false
+	}
+	return causes, true
+}
+
+func hasMultipleCauses(err error) bool {
+	if err == nil {
+		return false
+	}
+	if group, ok := err.(interface{ Unwrap() []error }); ok {
+		nonNil := 0
+		for _, c := range group.Unwrap() {
+			if c != nil {
+				nonNil++
+				if nonNil > 1 || hasMultipleCauses(c) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return hasMultipleCauses(wrapped)
+	}
+	return false
 }
 
 type palette struct {

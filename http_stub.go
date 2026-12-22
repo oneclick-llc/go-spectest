@@ -70,6 +70,9 @@ func (h *HTTPStub) Stub(method, urlPattern string, resp HTTPStubResponse) {
 // RoundTrip implements http.RoundTripper.
 func (h *HTTPStub) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, err
 	}
 	var bodyBytes []byte
@@ -79,6 +82,9 @@ func (h *HTTPStub) RoundTrip(req *http.Request) (*http.Response, error) {
 		_ = req.Body.Close()
 		if err != nil {
 			return nil, fmt.Errorf("spectest: read outbound HTTP body: %w", err)
+		}
+		if err := req.Context().Err(); err != nil {
+			return nil, err
 		}
 	}
 

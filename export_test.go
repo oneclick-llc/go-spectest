@@ -548,3 +548,56 @@ func TestExportNormalizesBracketedArrayQueryParams(t *testing.T) {
 		t.Fatalf("expected profile_ids[] normalized to profile_ids, got %+v", outShape)
 	}
 }
+
+func TestExportRedactsEmptyPathURLAndEventDiscriminator(t *testing.T) {
+	var specs spectest.Specs[testEnv]
+	specs.Add("empty path url and event discriminator", func(b *spectest.B[testEnv]) {
+		b.Given(spectest.GivenHTTP(
+			func(e *testEnv) *spectest.HTTPStub { return nil },
+			"stub event discriminator", "GET", "/v1/event",
+			spectest.HTTPStubResponse{Status: 200, Body: `{"event":"token=stub-secret-val"}`, To: "svc"},
+		))
+		b.When(spectest.Get[testEnv]("https://user:pass-empty@example.test?tokens[]=empty-path-secret&ok=1")).
+			Then("ok").Covers("A-1").Expect(spectest.Status[testEnv](200))
+	})
+
+	outcomes := []spectest.ScenarioOutcome[testEnv]{{
+		Feature:  "Redaction",
+		Scenario: specs[0],
+		Results: []spectest.StepResult{{
+			StatusCode: 200,
+			Body:       []byte(`{"event":"token=resp-secret-val"}`),
+		}},
+	}}
+
+	exported := spectest.BuildUseCasesExport(outcomes, false)
+	raw, err := json.Marshal(exported)
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	rawStr := string(raw)
+	for _, secret := range []string{"pass-empty", "empty-path-secret", "stub-secret-val", "resp-secret-val"} {
+		if strings.Contains(rawStr, secret) {
+			t.Fatalf("exported JSON leaked %q:\n%s", secret, rawStr)
+		}
+	}
+
+	givenStep := exported[0].Steps[0]
+	if got := givenStep.Shapes[0]["event"]; got != "string=token=…" {
+		t.Fatalf("given discriminator shape = %q, want string=token=…", got)
+	}
+	whenStep := exported[0].Steps[1]
+	if !strings.Contains(whenStep.HTTP, "tokens[]=…") || !strings.Contains(whenStep.Text, "tokens[]=…") {
+		t.Fatalf("expected redacted empty-path URL in HTTP/Text, got http=%q text=%q", whenStep.HTTP, whenStep.Text)
+	}
+	thenStep := exported[0].Steps[2]
+	if got := thenStep.Shapes[0]["event"]; got != "string=token=…" {
+		t.Fatalf("response discriminator shape = %q, want string=token=…", got)
+	}
+
+	// Normal event discriminator stays untouched.
+	normalShape := spectest.ComputeShape(map[string]any{"event": "item.created"})
+	if got := normalShape["event"]; got != "string=item.created" {
+		t.Fatalf("normal discriminator shape = %q, want string=item.created", got)
+	}
+}

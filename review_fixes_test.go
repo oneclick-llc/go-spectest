@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -489,5 +491,134 @@ func TestV016HTTPStubContextRawJSONShapeQueryCheckAndJoinedMismatch(t *testing.T
 	}
 	if !strings.Contains(out.String(), "first-field") || !strings.Contains(out.String(), "second-field") {
 		t.Fatalf("expected both joined mismatches in output:\n%s", out.String())
+	}
+}
+
+type trackingBody struct {
+	data    []byte
+	readPos int
+	onRead  func()
+	closed  bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	if b.onRead != nil {
+		b.onRead()
+	}
+	if b.readPos >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.readPos:])
+	b.readPos += n
+	return n, nil
+}
+
+func (b *trackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestV017HTTPStubBodyCloseMalformedQueryAndWrappedMultiErrors(t *testing.T) {
+	// 1. Pre-canceled request closes req.Body without consuming stub.
+	stub := spectest.NewHTTPStub()
+	stub.Stub("POST", "/v1/items", spectest.HTTPStubResponse{Status: 201})
+	stub.Stub("POST", "/v1/items", spectest.HTTPStubResponse{Status: 500})
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	preBody := &trackingBody{data: []byte(`{"x":1}`)}
+	preReq, _ := http.NewRequestWithContext(canceledCtx, http.MethodPost, "http://svc/v1/items", preBody)
+	if _, err := stub.RoundTrip(preReq); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if !preBody.closed {
+		t.Fatal("expected RoundTrip to close req.Body on pre-canceled context")
+	}
+
+	// 2. Context canceled during body read closes req.Body without consuming stub.
+	midCtx, midCancel := context.WithCancel(context.Background())
+	midBody := &trackingBody{data: []byte(`{"x":2}`), onRead: midCancel}
+	midReq, _ := http.NewRequestWithContext(midCtx, http.MethodPost, "http://svc/v1/items", midBody)
+	if _, err := stub.RoundTrip(midReq); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled during body read, got %v", err)
+	}
+	if !midBody.closed {
+		t.Fatal("expected RoundTrip to close req.Body on mid-read cancel")
+	}
+	if len(stub.Requests()) != 0 {
+		t.Fatalf("canceled requests must not consume stubs or record requests, got %d", len(stub.Requests()))
+	}
+	liveReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://svc/v1/items", nil)
+	resp, err := stub.RoundTrip(liveReq)
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("expected first stub (201) still intact, got resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// 3. WithNoQuery fails instead of falsely passing when outbound query is malformed.
+	var badQSpecs spectest.Specs[demoEnv]
+	badQSpecs.Add("malformed query", func(b *spectest.B[demoEnv]) {
+		b.When(spectest.Run[demoEnv]("call", func(_ context.Context, env *demoEnv) error {
+			req, _ := http.NewRequest(http.MethodGet, "http://svc/v1/devices?application=%ZZ", nil)
+			r, err := (&http.Client{Transport: env.httpStub}).Do(req)
+			if err != nil {
+				return err
+			}
+			_ = r.Body.Close()
+			return nil
+		})).Then("must reject malformed query").Covers("A-1").Expect(
+			spectest.HTTPRequest[demoEnv]("GET", "/v1/devices", spectest.WithNoQuery("application")),
+		)
+	})
+	badQCfg := spectest.Config[demoEnv]{
+		NewEnv: func(context.Context) (*demoEnv, func() error, error) {
+			st := spectest.NewHTTPStub()
+			st.Stub("GET", "/v1/devices", spectest.HTTPStubResponse{Status: 200})
+			return &demoEnv{httpStub: st}, nil, nil
+		},
+		HTTPStubOf: func(e *demoEnv) *spectest.HTTPStub { return e.httpStub },
+	}
+	if _, _, fails := spectest.RunScenario(badQCfg, badQSpecs[0]); len(fails) == 0 {
+		t.Fatal("expected WithNoQuery to fail on malformed query ?application=%ZZ")
+	}
+
+	// 4. printMismatch preserves wrapper context and all causes for wrapped errors.Join and multi-%w fmt.Errorf.
+	dir := t.TempDir()
+	behaviorFile := filepath.Join(dir, "behavior.md")
+	if err := os.WriteFile(behaviorFile, []byte("A-1. Rule.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var errSpecs spectest.Specs[demoEnv]
+	errSpecs.Add("wrapped join", func(b *spectest.B[demoEnv]) {
+		b.When(spectest.Run[demoEnv]("noop", func(context.Context, *demoEnv) error { return nil })).
+			Then("wrapped join").Covers("A-1").
+			ExpectFunc("wrapped join", func(context.Context, *demoEnv, spectest.StepResult) error {
+				return fmt.Errorf("details: %w", errors.Join(
+					spectest.Difference("first-wrap", "a", "b"),
+					spectest.Difference("second-wrap", 1, 2),
+				))
+			})
+	})
+	errSpecs.Add("multi %w wrapper", func(b *spectest.B[demoEnv]) {
+		b.When(spectest.Run[demoEnv]("noop", func(context.Context, *demoEnv) error { return nil })).
+			Then("multi %w").Covers("A-1").
+			ExpectFunc("multi %w", func(context.Context, *demoEnv, spectest.StepResult) error {
+				return fmt.Errorf("outer context (%w and %w)", errors.New("alpha-err"), errors.New("beta-err"))
+			})
+	})
+	var out, errBuf bytes.Buffer
+	code := spectest.RunMain(spectest.Config[demoEnv]{
+		BehaviorPath: behaviorFile,
+		Features:     []spectest.Feature[demoEnv]{{Name: "Errors", Specs: errSpecs}},
+		NewEnv:       func(context.Context) (*demoEnv, func() error, error) { return &demoEnv{}, nil, nil },
+	}, []string{"-no-color"}, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	gotOut := out.String()
+	for _, want := range []string{"details:", "first-wrap", "second-wrap", "outer context (alpha-err and beta-err)"} {
+		if !strings.Contains(gotOut, want) {
+			t.Fatalf("printMismatch output missing %q:\n%s", want, gotOut)
+		}
 	}
 }

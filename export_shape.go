@@ -82,7 +82,7 @@ func shapeTypeOf(v any, discriminator bool) string {
 		return "null"
 	case string:
 		if discriminator {
-			return "string=" + x
+			return "string=" + sanitizeRawText(x)
 		}
 		return "string"
 	case float64, json.Number:

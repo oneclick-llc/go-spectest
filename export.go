@@ -199,7 +199,7 @@ func buildOutboundHTTPSteps[Env any](checks []Check[Env], res StepResult) []Expo
 
 func buildWhenHTTPStep[Env any](req Request[Env]) ExportedStep {
 	method := strings.ToUpper(req.Method)
-	path := req.URI
+	path := sanitizeExportURL(req.URI)
 	params := make(map[string]any)
 	var rawQuery string
 

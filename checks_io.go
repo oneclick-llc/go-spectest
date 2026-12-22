@@ -330,9 +330,12 @@ func verifyOutboundHTTP(rec RecordedHTTPRequest, cfg httpExpectConfig) error {
 	if len(cfg.queries) > 0 || len(cfg.noQueries) > 0 {
 		u, err := url.Parse(rec.URL)
 		if err != nil {
-			return fmt.Errorf("parse outbound HTTP URL %q: %w", rec.URL, err)
+			return fmt.Errorf("parse outbound HTTP URL %q: %w", sanitizeExportURL(rec.URL), err)
 		}
-		q := u.Query()
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			return fmt.Errorf("parse outbound HTTP query %q: %w", sanitizeRawQuery(u.RawQuery), err)
+		}
 		for _, qe := range cfg.queries {
 			if !q.Has(qe.key) {
 				return Difference("outbound HTTP query "+qe.key, qe.values, "<unset>")
