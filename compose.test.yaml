@@ -1,0 +1,34 @@
+# Isolated test environment for PostgreSQL integration tests in pgtest.
+# No fixed container names or published host ports so multiple checkouts stay isolated.
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: test_password
+      POSTGRES_DB: spectest_test
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d spectest_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  go_test:
+    image: golang:1.26-bookworm
+    working_dir: /src
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TEST_DATABASE_URL: postgres://postgres:test_password@postgres:5432/spectest_test?sslmode=disable
+      CGO_ENABLED: "1"
+    volumes:
+      - .:/src
+      - go_mod_cache:/go/pkg/mod
+      - go_build_cache:/root/.cache/go-build
+    command: ["sleep", "infinity"]
+
+volumes:
+  go_mod_cache:
+  go_build_cache:

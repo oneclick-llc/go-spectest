@@ -1,0 +1,310 @@
+package spectest
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// ExportedUseCase is the JSON record format consumed by cross-service contract stitchers.
+type ExportedUseCase struct {
+	File   string         `json:"file"`
+	Group  string         `json:"group"`
+	Title  string         `json:"title"`
+	Status string         `json:"status"`
+	Steps  []ExportedStep `json:"steps"`
+}
+
+// ExportedStep represents one Given, When, or Then step in a use-case JSON export.
+type ExportedStep struct {
+	Kind         string              `json:"kind"`
+	Text         string              `json:"text"`
+	Data         any                 `json:"data"`
+	Kafka        string              `json:"kafka,omitempty"`
+	Contract     *bool               `json:"contract,omitempty"`
+	From         string              `json:"from,omitempty"`
+	To           string              `json:"to,omitempty"`
+	HTTP         string              `json:"http,omitempty"`
+	HTTPOut      string              `json:"http_out,omitempty"`
+	HTTPResponse *int                `json:"http_response,omitempty"`
+	Shapes       []map[string]string `json:"shapes,omitempty"`
+}
+
+// WriteUseCasesJSON writes the use-case export JSON to path.
+// Infrastructure outcomes are excluded unless includeInfrastructure is true.
+func WriteUseCasesJSON[Env any](path string, outcomes []ScenarioOutcome[Env], includeInfrastructure bool) error {
+	exported := BuildUseCasesExport(outcomes, includeInfrastructure)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(exported); err != nil {
+		return fmt.Errorf("marshal use cases: %w", err)
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create export directory: %w", err)
+		}
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
+// BuildUseCasesExport converts scenario outcomes into ExportedUseCase entries.
+// Infrastructure outcomes are excluded unless includeInfrastructure is true.
+func BuildUseCasesExport[Env any](outcomes []ScenarioOutcome[Env], includeInfrastructure bool) []ExportedUseCase {
+	out := make([]ExportedUseCase, 0, len(outcomes))
+	for _, oc := range outcomes {
+		if oc.Infrastructure && !includeInfrastructure {
+			continue
+		}
+		status := "passed"
+		if len(oc.Failures) > 0 {
+			status = "failed"
+		}
+		file := oc.File
+		if file == "" {
+			file = "./specs"
+		}
+		out = append(out, ExportedUseCase{
+			File:   file,
+			Group:  oc.Feature,
+			Title:  oc.Scenario.Name,
+			Status: status,
+			Steps:  buildExportSteps(oc.Scenario, oc.Results),
+		})
+	}
+	return out
+}
+
+func buildExportSteps[Env any](sc Spec[Env], results []StepResult) []ExportedStep {
+	var steps []ExportedStep
+
+	for _, setup := range sc.Setups {
+		if setup.Export != nil {
+			steps = append(steps, *setup.Export)
+		} else {
+			steps = append(steps, ExportedStep{Kind: "given", Text: setup.Desc})
+		}
+	}
+
+	for i, st := range sc.Steps {
+		var res StepResult
+		if i < len(results) {
+			res = results[i]
+		}
+		switch st.Request.Kind {
+		case RequestHTTP:
+			steps = append(steps, buildWhenHTTPStep(st.Request))
+			steps = append(steps, buildThenHTTPStep(st.Meaning, res))
+		case RequestKafka:
+			steps = append(steps, buildWhenKafkaStep(st.Request))
+			steps = append(steps, ExportedStep{Kind: "then", Text: st.Meaning})
+		case RequestRun:
+			steps = append(steps, ExportedStep{Kind: "when", Text: st.Request.Summary()})
+			steps = append(steps, ExportedStep{Kind: "then", Text: st.Meaning})
+		}
+
+		steps = append(steps, buildPublishedSteps(res)...)
+		steps = append(steps, buildOutboundHTTPSteps(st.Checks, res)...)
+	}
+	return steps
+}
+
+func buildPublishedSteps(res StepResult) []ExportedStep {
+	if res.Published == nil || len(*res.Published) == 0 {
+		return nil
+	}
+	out := make([]ExportedStep, 0, len(*res.Published))
+	for _, rec := range *res.Published {
+		payload := decodeExportPayload(rec.Payload)
+		out = append(out, ExportedStep{
+			Kind:   "then",
+			Text:   fmt.Sprintf("Kafka `%s`", rec.Topic),
+			Kafka:  rec.Topic,
+			Data:   []any{payload},
+			Shapes: []map[string]string{ComputeShape(payload)},
+		})
+	}
+	return out
+}
+
+func buildOutboundHTTPSteps[Env any](checks []Check[Env], res StepResult) []ExportedStep {
+	if res.HTTPRequests == nil || len(*res.HTTPRequests) == 0 {
+		return nil
+	}
+	var out []ExportedStep
+	for _, rec := range *res.HTTPRequests {
+		target := rec.To
+		if target == "" {
+			for _, chk := range checks {
+				if chk.httpOut != nil && matchHTTPPattern(chk.httpOut.Method, chk.httpOut.URLPattern, rec.Method, rec.URL, rec.Path) {
+					target = chk.httpOut.Target
+					break
+				}
+			}
+		}
+		if target == "" {
+			continue
+		}
+		endpoint := strings.ToUpper(rec.Method) + " " + rec.Path
+		if rec.Path == "" {
+			endpoint = strings.ToUpper(rec.Method) + " " + rec.URL
+		}
+		step := ExportedStep{
+			Kind:    "then",
+			Text:    fmt.Sprintf("HTTP `%s` to `%s`", endpoint, target),
+			HTTPOut: endpoint,
+			To:      target,
+		}
+		if len(rec.Body) > 0 {
+			body := decodeExportPayload(rec.Body)
+			step.Data = body
+			if shape := ComputeShape(body); len(shape) > 0 {
+				step.Shapes = []map[string]string{shape}
+			}
+		} else if u, err := url.Parse(rec.URL); err == nil && len(u.Query()) > 0 {
+			params := queryParamsMap(u.Query())
+			step.Data = params
+			if shape := ComputeShape(params); len(shape) > 0 {
+				step.Shapes = []map[string]string{shape}
+			}
+		}
+		out = append(out, step)
+	}
+	return out
+}
+
+func buildWhenHTTPStep[Env any](req Request[Env]) ExportedStep {
+	method := strings.ToUpper(req.Method)
+	path := req.URI
+	params := make(map[string]any)
+
+	if u, err := url.Parse(req.URI); err == nil {
+		if u.Path != "" {
+			path = u.Path
+		}
+		params = queryParamsMap(u.Query())
+	}
+	data := make(map[string]any)
+	if len(params) > 0 {
+		data["params"] = params
+	}
+	if len(req.Headers) > 0 {
+		data["headers"] = SanitizeHeaders(req.Headers)
+	}
+	if req.Body != "" {
+		data["body"] = decodeExportString(req.Body)
+	}
+
+	endpoint := method + " " + path
+	step := ExportedStep{
+		Kind: "when",
+		Text: fmt.Sprintf("HTTP `%s`", endpoint),
+		Data: data,
+		HTTP: endpoint,
+	}
+	if len(data) == 0 {
+		step.Data = nil
+	}
+	var shaped any = params
+	if body, ok := data["body"].(map[string]any); ok {
+		shaped = body
+	}
+	if shape := ComputeShape(shaped); len(shape) > 0 {
+		step.Shapes = []map[string]string{shape}
+	}
+	return step
+}
+
+func buildThenHTTPStep(meaning string, res StepResult) ExportedStep {
+	step := ExportedStep{Kind: "then", Text: meaning}
+	if res.StatusCode == 0 {
+		return step
+	}
+	status := res.StatusCode
+	step.HTTPResponse = &status
+	step.Text = fmt.Sprintf("HTTP %d — %s", status, meaning)
+	if len(res.Body) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(res.Body))
+		dec.UseNumber()
+		if err := dec.Decode(&step.Data); err == nil {
+			if shape := ComputeShape(step.Data); len(shape) > 0 {
+				step.Shapes = []map[string]string{shape}
+			}
+		}
+	}
+	return step
+}
+
+func buildWhenKafkaStep[Env any](req Request[Env]) ExportedStep {
+	inContract := !req.OffContract
+	payloads := make([]any, 0, len(req.Messages))
+	shapes := make([]map[string]string, 0, len(req.Messages))
+
+	for _, msg := range req.Messages {
+		payload := msg.Payload
+		if rawStr, ok := payload.(string); ok {
+			payload = decodeExportString(rawStr)
+		}
+		shapes = append(shapes, ComputeShape(payload))
+		payloads = append(payloads, payload)
+	}
+
+	text := fmt.Sprintf("Kafka `%s`", req.Topic)
+	if req.From != "" {
+		text += fmt.Sprintf(" from `%s`", req.From)
+	}
+	if !inContract {
+		text += " (off-contract)"
+	}
+
+	return ExportedStep{
+		Kind:     "when",
+		Text:     text,
+		Data:     payloads,
+		Kafka:    req.Topic,
+		Contract: &inContract,
+		From:     req.From,
+		Shapes:   shapes,
+	}
+}
+
+func decodeExportPayload(raw []byte) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	if json.Valid(raw) {
+		if val, err := decodeJSONNumber(raw); err == nil {
+			return val
+		}
+	}
+	return string(raw)
+}
+
+func decodeExportString(raw string) any {
+	if json.Valid([]byte(raw)) {
+		if val, err := decodeJSONNumber([]byte(raw)); err == nil {
+			return val
+		}
+	}
+	return raw
+}
+
+func queryParamsMap(values url.Values) map[string]any {
+	params := make(map[string]any, len(values))
+	for k, vals := range values {
+		if len(vals) == 1 {
+			params[k] = vals[0]
+		} else {
+			params[k] = vals
+		}
+	}
+	return params
+}

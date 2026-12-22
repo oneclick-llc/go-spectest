@@ -1,0 +1,324 @@
+package spectest
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+type publishExpectConfig struct {
+	checkKey    bool
+	wantKey     string
+	requireKey  bool
+	partialJSON bool
+}
+
+// PublishExpectOption configures PublishedJSON and PublishedPartial checks.
+type PublishExpectOption func(*publishExpectConfig)
+
+// WithKey requires the published Kafka record to have the exact key.
+func WithKey(key string) PublishExpectOption {
+	return func(c *publishExpectConfig) {
+		c.checkKey = true
+		c.wantKey = key
+	}
+}
+
+// WithNonNilKey requires the published Kafka record to have a non-nil, non-empty key.
+func WithNonNilKey() PublishExpectOption {
+	return func(c *publishExpectConfig) {
+		c.requireKey = true
+	}
+}
+
+// PublishedJSON asserts that a Kafka record with exact JSON payload was published to topic.
+func PublishedJSON[Env any](topic string, expected any, opts ...PublishExpectOption) Check[Env] {
+	cfg := publishExpectConfig{}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return publishedCheck[Env](topic, expected, cfg)
+}
+
+// PublishedPartial asserts that a Kafka record matching partial JSON was published to topic.
+func PublishedPartial[Env any](topic string, expected any, opts ...PublishExpectOption) Check[Env] {
+	cfg := publishExpectConfig{partialJSON: true}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return publishedCheck[Env](topic, expected, cfg)
+}
+
+func publishedCheck[Env any](topic string, expected any, cfg publishExpectConfig) Check[Env] {
+	return Check[Env]{
+		Desc: fmt.Sprintf("Kafka published to %s", topic),
+		Fn: func(_ context.Context, _ *Env, res StepResult) error {
+			if res.Published == nil {
+				return Difference("Kafka publications", "record on "+topic, "<unobserved>")
+			}
+			var matching []PublishedRecord
+			for _, rec := range *res.Published {
+				if rec.Topic == topic {
+					matching = append(matching, rec)
+				}
+			}
+			if len(matching) == 0 {
+				return Difference("Kafka publications to "+topic, "at least 1", 0)
+			}
+			var firstErr error
+			for _, rec := range matching {
+				err := checkPublishedRecord(rec, expected, cfg)
+				if err == nil {
+					return nil
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+			return firstErr
+		},
+	}
+}
+
+func checkPublishedRecord(rec PublishedRecord, expected any, cfg publishExpectConfig) error {
+	if cfg.checkKey {
+		if rec.Key == nil {
+			return Difference("Kafka key", cfg.wantKey, "<nil>")
+		}
+		if string(rec.Key) != cfg.wantKey {
+			return Difference("Kafka key", cfg.wantKey, string(rec.Key))
+		}
+	}
+	if cfg.requireKey && len(rec.Key) == 0 {
+		return Difference("Kafka key", "<non-empty>", "<empty>")
+	}
+	if cfg.partialJSON {
+		return VerifyPartialJSON("Kafka JSON payload", expected, rec.Payload)
+	}
+	return VerifyExactJSON("Kafka JSON payload", expected, rec.Payload)
+}
+
+// NoPublications asserts that no Kafka messages were published during the step.
+func NoPublications[Env any]() Check[Env] {
+	return Check[Env]{
+		Desc: "no Kafka publications",
+		Fn: func(_ context.Context, _ *Env, res StepResult) error {
+			if res.Published == nil {
+				return Difference("Kafka publications", 0, "<unobserved>")
+			}
+			if len(*res.Published) != 0 {
+				return Difference("Kafka publications", 0, len(*res.Published))
+			}
+			return nil
+		},
+	}
+}
+
+// NoPublicationsTo asserts that no Kafka messages were published to topic during the step.
+func NoPublicationsTo[Env any](topic string) Check[Env] {
+	return PublishedCount[Env](topic, 0)
+}
+
+// PublishedCount asserts that exactly count Kafka messages were published to topic during the step.
+func PublishedCount[Env any](topic string, want int) Check[Env] {
+	return Check[Env]{
+		Desc: fmt.Sprintf("Kafka publications to %s == %d", topic, want),
+		Fn: func(_ context.Context, _ *Env, res StepResult) error {
+			if res.Published == nil {
+				return Difference("Kafka publications to "+topic, want, "<unobserved>")
+			}
+			count := 0
+			for _, rec := range *res.Published {
+				if rec.Topic == topic {
+					count++
+				}
+			}
+			if count != want {
+				return Difference("Kafka publications to "+topic, want, count)
+			}
+			return nil
+		},
+	}
+}
+
+type httpExpectConfig struct {
+	hasBody   bool
+	exactBody bool
+	body      any
+	headers   KV
+	target    string
+	hasCount  bool
+	wantCount int
+}
+
+// HTTPExpectOption configures HTTPRequest checks.
+type HTTPExpectOption func(*httpExpectConfig)
+
+// WithBodyPartial requires the outbound HTTP request JSON body to left-match expected.
+func WithBodyPartial(expected any) HTTPExpectOption {
+	return func(c *httpExpectConfig) {
+		c.hasBody = true
+		c.exactBody = false
+		c.body = expected
+	}
+}
+
+// WithBodyExact requires the outbound HTTP request JSON body to match expected exactly.
+func WithBodyExact(expected any) HTTPExpectOption {
+	return func(c *httpExpectConfig) {
+		c.hasBody = true
+		c.exactBody = true
+		c.body = expected
+	}
+}
+
+// WithHeader requires the outbound HTTP request to carry header name with exact value.
+func WithHeader(name, value string) HTTPExpectOption {
+	return func(c *httpExpectConfig) {
+		if c.headers == nil {
+			c.headers = KV{}
+		}
+		c.headers[name] = value
+	}
+}
+
+// WithTarget annotates the target service repository name for cross-service export stitching.
+func WithTarget(service string) HTTPExpectOption {
+	return func(c *httpExpectConfig) {
+		c.target = service
+	}
+}
+
+// WithCount requires an exact number of matching outbound HTTP requests.
+func WithCount(n int) HTTPExpectOption {
+	return func(c *httpExpectConfig) {
+		c.hasCount = true
+		c.wantCount = n
+	}
+}
+
+// HTTPRequest asserts that one (or WithCount) matching outbound HTTP request was made.
+func HTTPRequest[Env any](method, urlPattern string, opts ...HTTPExpectOption) Check[Env] {
+	cfg := httpExpectConfig{}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	var meta *httpOutCheckMeta
+	if cfg.target != "" {
+		meta = &httpOutCheckMeta{
+			Method:     strings.ToUpper(method),
+			URLPattern: urlPattern,
+			Target:     cfg.target,
+			Body:       cfg.body,
+		}
+	}
+	label := fmt.Sprintf("HTTP %s %s", strings.ToUpper(method), urlPattern)
+	return Check[Env]{
+		Desc:    "outbound " + label,
+		httpOut: meta,
+		Fn: func(_ context.Context, _ *Env, res StepResult) error {
+			if res.HTTPRequests == nil {
+				return Difference("outbound HTTP requests", label, "<unobserved>")
+			}
+			var candidates []RecordedHTTPRequest
+			for _, rec := range *res.HTTPRequests {
+				if matchHTTPPattern(method, urlPattern, rec.Method, rec.URL, rec.Path) {
+					candidates = append(candidates, rec)
+				}
+			}
+			if len(candidates) == 0 {
+				if cfg.hasCount && cfg.wantCount == 0 {
+					return nil
+				}
+				return Difference("outbound "+label, "at least 1 request", 0)
+			}
+			var matched int
+			var firstErr error
+			for _, rec := range candidates {
+				if err := verifyOutboundHTTP(rec, cfg); err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				matched++
+			}
+			if cfg.hasCount {
+				if matched != cfg.wantCount {
+					if firstErr != nil && matched == 0 {
+						return firstErr
+					}
+					return Difference("outbound "+label+" count", cfg.wantCount, matched)
+				}
+				return nil
+			}
+			if matched == 0 {
+				return firstErr
+			}
+			return nil
+		},
+	}
+}
+
+func verifyOutboundHTTP(rec RecordedHTTPRequest, cfg httpExpectConfig) error {
+	for name, want := range cfg.headers {
+		if len(rec.Header.Values(name)) == 0 {
+			return Difference("outbound HTTP header "+name, want, "<unset>")
+		}
+		if got := rec.Header.Get(name); got != want {
+			return Difference("outbound HTTP header "+name, want, got)
+		}
+	}
+	if cfg.hasBody {
+		if cfg.exactBody {
+			return VerifyExactJSON("outbound HTTP JSON body", cfg.body, rec.Body)
+		}
+		return VerifyPartialJSON("outbound HTTP JSON body", cfg.body, rec.Body)
+	}
+	return nil
+}
+
+// NoHTTPRequest asserts that no outbound HTTP request matched method and urlPattern.
+func NoHTTPRequest[Env any](method, urlPattern string) Check[Env] {
+	label := fmt.Sprintf("HTTP %s %s", strings.ToUpper(method), urlPattern)
+	return Check[Env]{
+		Desc: "no outbound " + label,
+		Fn: func(_ context.Context, _ *Env, res StepResult) error {
+			if res.HTTPRequests == nil {
+				return Difference("outbound HTTP requests", "0 matching "+label, "<unobserved>")
+			}
+			count := 0
+			for _, rec := range *res.HTTPRequests {
+				if matchHTTPPattern(method, urlPattern, rec.Method, rec.URL, rec.Path) {
+					count++
+				}
+			}
+			if count != 0 {
+				return Difference("outbound "+label, 0, count)
+			}
+			return nil
+		},
+	}
+}
+
+func matchHTTPPattern(wantMethod, pattern, gotMethod, gotURL, gotPath string) bool {
+	if wantMethod != "" && wantMethod != "*" && !strings.EqualFold(wantMethod, gotMethod) {
+		return false
+	}
+	if pattern == "" || pattern == "*" {
+		return true
+	}
+	if gotURL == pattern || gotPath == pattern {
+		return true
+	}
+	if u, err := url.Parse(gotURL); err == nil && u.RequestURI() == pattern {
+		return true
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return false
+	}
+	return re.MatchString(gotURL) || re.MatchString(gotPath)
+}
