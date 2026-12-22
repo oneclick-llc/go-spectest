@@ -276,29 +276,49 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 
 	var specs spectest.Specs[testEnv]
 	specs.Add("redacts structured HTTP and Kafka payloads while preserving shapes", func(b *spectest.B[testEnv]) {
+		b.Given(spectest.GivenHTTP(
+			func(*testEnv) *spectest.HTTPStub { return nil },
+			"downstream auth call",
+			"GET", "/v1/check?token=given-url-secret&private_key=given-priv-secret&ok=1",
+			spectest.HTTPStubResponse{Status: 200, To: "auth-svc"},
+		))
+
 		b.When(spectest.Post[testEnv]("/v1/login", map[string]any{
-			"password":  "req-pw-secret",
-			"secretPin": 123456,
-			"hasToken":  true,
-			"nested":    map[string]any{"api_key": "req-apikey-secret", "safe": "visible"},
+			"password":   "req-pw-secret",
+			"secretPin":  123456,
+			"hasToken":   true,
+			"session_id": "req-session-secret",
+			"cookie":     "req-cookie-secret",
+			"embedded":   `{"secret_obj":{"a":"nested-str-secret"},"safe":"ok"}`,
+			"nested":     map[string]any{"api_key": "req-apikey-secret", "safe": "visible"},
 		}, spectest.KV{"X-Password": "hdr-pw-secret"})).
 			Then("authenticates").Covers("A-1").Expect(spectest.Status[testEnv](200))
 
-		b.When(spectest.Post[testEnv]("/v1/form", "password=form-pw-secret&id=42",
+		b.When(spectest.Post[testEnv]("/v1/form", "password=form-pw-secret&private_key=form-priv-secret&id=42",
 			spectest.KV{"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"})).
 			Then("accepts form").Covers("A-1").Expect(spectest.Status[testEnv](200))
+
+		b.When(spectest.Post[testEnv]("/v1/raw", "token=raw-form-no-ct&id=7",
+			spectest.KV{"Content-Type": "text/plain"})).
+			Then("accepts plain text").Covers("A-1").Expect(spectest.Status[testEnv](200))
+
+		b.When(spectest.Post[testEnv]("/v1/broken", `{"password":"broken-req-secret",`,
+			spectest.KV{"Content-Type": "application/json"})).
+			Then("rejects broken JSON").Covers("A-1").Expect(spectest.Status[testEnv](400))
 
 		b.When(spectest.KafkaBatch[testEnv]("events",
 			spectest.KafkaMsg(map[string]any{
 				"nested": []any{map[string]any{
-					"password":                   []any{"kafka-array-secret"},
-					"invalid_notification_token": false,
-					"notification_token":         "kafka-token-secret",
-					"following_profile_private":  true,
-					"preference_key":             "mentions",
+					"password":             []any{"kafka-array-secret"},
+					"invalid_device_token": false,
+					"device_token":         "kafka-token-secret",
+					"profile_private":      true,
+					"setting_key":          "mentions",
 				}},
 			}),
 			spectest.KafkaMsg(`{"authorization":"kafka-json-secret","secret_obj":{"a":"nested-secret","b":8675309}}`),
+			spectest.KafkaMsg(`{"token":"truncated-kafka-secret`),
+			spectest.KafkaMsg(`{"id":12`),
 			spectest.KafkaMsg(nestedSecret{PrivateKey: "struct-priv-secret", PublicID: 9007199254740993}),
 		)).Then("consumes").Covers("A-1").Expect(spectest.Success[testEnv]())
 	})
@@ -319,9 +339,15 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 			Method: "POST",
 			URL:    "https://downstream/v1/form",
 			Path:   "/v1/form",
-			Header: map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}},
+			Header: map[string][]string{"content-type": {"application/x-www-form-urlencoded"}},
 			Body:   []byte(`token=out-form-secret&user=u1`),
 			To:     "form-svc",
+		},
+		{
+			Method: "GET",
+			URL:    "https://user:url-pass-secret@downstream?token=empty-path-secret&ok=1",
+			Path:   "",
+			To:     "root-svc",
 		},
 	}
 	outcomes := []spectest.ScenarioOutcome[testEnv]{{
@@ -335,6 +361,8 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 				HTTPRequests: &outReqs,
 			},
 			{StatusCode: 200},
+			{StatusCode: 200},
+			{StatusCode: 400},
 			{Processed: true},
 		},
 	}}
@@ -350,10 +378,14 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 	rawStr := string(raw)
 
 	for _, forbidden := range []string{
-		"req-pw-secret", "123456", "req-apikey-secret", "hdr-pw-secret",
-		"form-pw-secret", "kafka-array-secret", "kafka-token-secret",
-		"kafka-json-secret", "nested-secret", "8675309", "struct-priv-secret",
+		"given-url-secret", "given-priv-secret",
+		"req-pw-secret", "123456", "req-session-secret", "req-cookie-secret",
+		"nested-str-secret", "req-apikey-secret", "hdr-pw-secret",
+		"form-pw-secret", "form-priv-secret", "raw-form-no-ct", "broken-req-secret",
+		"kafka-array-secret", "kafka-token-secret", "kafka-json-secret",
+		"nested-secret", "8675309", "truncated-kafka-secret", "struct-priv-secret",
 		"pub-secret", "out-http-token", "out-form-secret",
+		"url-pass-secret", "empty-path-secret",
 		"resp-token-secret", "777",
 	} {
 		if strings.Contains(rawStr, forbidden) {
@@ -361,16 +393,20 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 		}
 	}
 
-	// Non-secret fields, int64 precision, boolean flags, and original shapes must remain intact.
+	// Non-secret fields, int64 precision, boolean flags, sanitized URLs, and original shapes must remain intact.
 	for _, want := range []string{
+		`"http_out": "GET /v1/check?token=…&private_key=…&ok=1"`,
+		`"http_out": "GET https://user:%E2%80%A6@downstream?token=…&ok=1"`,
 		`"safe": "visible"`,
 		`"hasToken": true`,
-		`"invalid_notification_token": false`,
-		`"following_profile_private": true`,
-		`"preference_key": "mentions"`,
+		`"invalid_device_token": false`,
+		`"profile_private": true`,
+		`"setting_key": "mentions"`,
 		`"public_id": 9007199254740993`,
-		`"body": "password=…&id=42"`,
+		`"body": "password=…&private_key=…&id=42"`,
+		`"body": "token=…&id=7"`,
 		`"data": "token=…&user=u1"`,
+		`"{\"id\":12"`,
 	} {
 		if !strings.Contains(rawStr, want) {
 			t.Errorf("exported use_cases.json missing expected %s:\n%s", want, rawStr)
@@ -382,22 +418,22 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 		t.Fatalf("Unmarshal exported JSON failed: %v", err)
 	}
 	steps := exported[0].Steps
-	// Step 0: POST /v1/login — shape preserves number for redacted secretPin and boolean for hasToken.
-	if got := steps[0].Shapes[0]["secretPin"]; got != "number" {
+	// Step 1 (after GivenHTTP at 0): POST /v1/login — shape preserves number for redacted secretPin and boolean for hasToken.
+	if got := steps[1].Shapes[0]["secretPin"]; got != "number" {
 		t.Errorf("when HTTP shape[secretPin] = %q, want number", got)
 	}
-	if got := steps[0].Shapes[0]["hasToken"]; got != "boolean" {
+	if got := steps[1].Shapes[0]["hasToken"]; got != "boolean" {
 		t.Errorf("when HTTP shape[hasToken] = %q, want boolean", got)
 	}
-	// Step 1: HTTP 200 response — shape preserves number for redacted secret_id.
-	if got := steps[1].Shapes[0]["data[].secret_id"]; got != "number" {
+	// Step 2: HTTP 200 response — shape preserves number for redacted secret_id.
+	if got := steps[2].Shapes[0]["data[].secret_id"]; got != "number" {
 		t.Errorf("then HTTP shape[data[].secret_id] = %q, want number", got)
 	}
-	// Step 2: Published Kafka — shape preserves string for client_secret and discriminator for event.
-	if got := steps[2].Shapes[0]["client_secret"]; got != "string" {
+	// Step 3: Published Kafka — shape preserves string for client_secret and discriminator for event.
+	if got := steps[3].Shapes[0]["client_secret"]; got != "string" {
 		t.Errorf("published Kafka shape[client_secret] = %q, want string", got)
 	}
-	// Step 7: When Kafka — shape preserves boolean for invalid_notification_token and number for secret_obj.b.
+	// When Kafka — shape preserves boolean for invalid_device_token and number for secret_obj.b.
 	var kafkaStep spectest.ExportedStep
 	for _, st := range steps {
 		if st.Kafka == "events" {
@@ -405,8 +441,8 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 			break
 		}
 	}
-	if got := kafkaStep.Shapes[0]["nested[].invalid_notification_token"]; got != "boolean" {
-		t.Errorf("when Kafka shape[nested[].invalid_notification_token] = %q, want boolean", got)
+	if got := kafkaStep.Shapes[0]["nested[].invalid_device_token"]; got != "boolean" {
+		t.Errorf("when Kafka shape[nested[].invalid_device_token] = %q, want boolean", got)
 	}
 	if got := kafkaStep.Shapes[1]["secret_obj.b"]; got != "number" {
 		t.Errorf("when Kafka shape[secret_obj.b] = %q, want number", got)

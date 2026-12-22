@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
 const redactedExportMarker = "…"
 
-var sensitiveHeaderSubstrings = []string{
+var sensitiveKeySubstrings = []string{
 	"session",
 	"authorization",
 	"token",
@@ -17,28 +18,15 @@ var sensitiveHeaderSubstrings = []string{
 	"secret",
 	"apikey",
 	"password",
-}
-
-var sensitiveQuerySubstrings = []string{
-	"session",
-	"authorization",
-	"token",
-	"cookie",
-	"secret",
-	"apikey",
-	"password",
-}
-
-var sensitiveFieldSubstrings = []string{
-	"authorization",
-	"token",
-	"password",
-	"secret",
-	"apikey",
 	"privatekey",
 }
 
-var headerNormalizer = strings.NewReplacer("-", "", "_", "")
+var (
+	headerNormalizer = strings.NewReplacer("-", "", "_", "")
+	// Matches JSON-like `"key": <quoted-or-truncated-string|number|flat-array>` fragments
+	// inside malformed strings so secrets cannot bypass JSON sanitization.
+	rawJSONKeyValueRE = regexp.MustCompile(`"((?:\\.|[^"\\])+)"(\s*:\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\[[^\[\]{}]*(?:\]|$))`)
+)
 
 // ComputeShape flattens a JSON-compatible value into field-path -> JSON type pairs:
 //   - nested objects use dot paths ("locale.en.message": "string")
@@ -125,24 +113,27 @@ func SanitizeHeaders(headers map[string]string) map[string]string {
 }
 
 func isSensitiveHeader(name string) bool {
-	return containsSensitiveSubstring(name, sensitiveHeaderSubstrings)
+	return containsSensitiveSubstring(name, sensitiveKeySubstrings)
 }
 
 func isSensitiveField(name string) bool {
-	return containsSensitiveSubstring(name, sensitiveFieldSubstrings)
+	return containsSensitiveSubstring(name, sensitiveKeySubstrings)
 }
 
-// SanitizeValue returns a copy of v with values under sensitive JSON field names
-// (token, authorization, password, secret, api_key, private_key) redacted
-// recursively. Structured Go values (structs, typed maps/slices) are normalized
-// via JSON so json struct tags are inspected consistently while preserving
-// integer precision via json.Number.
+// SanitizeValue returns a copy of v with values under sensitive key names
+// (session, authorization, token, cookie, secret, api_key, password, private_key)
+// redacted recursively. Structured Go values (structs, typed maps/slices) are
+// normalized via JSON so json struct tags are inspected consistently while
+// preserving integer precision via json.Number. Raw strings (including malformed
+// JSON or embedded JSON/form fragments) are scrubbed for sensitive key/value pairs.
 func SanitizeValue(v any) any {
 	if v == nil {
 		return nil
 	}
-	switch v.(type) {
-	case string, bool, json.Number,
+	switch x := v.(type) {
+	case string:
+		return sanitizeRawText(x)
+	case bool, json.Number,
 		int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64,
 		float32, float64:
@@ -161,6 +152,8 @@ func SanitizeValue(v any) any {
 
 func sanitizeNormalized(v any) any {
 	switch x := v.(type) {
+	case string:
+		return sanitizeRawText(x)
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
@@ -204,11 +197,11 @@ func redactAllValues(v any) any {
 }
 
 func isSensitiveQueryKey(rawKey string) bool {
-	if containsSensitiveSubstring(rawKey, sensitiveQuerySubstrings) {
+	if containsSensitiveSubstring(rawKey, sensitiveKeySubstrings) {
 		return true
 	}
 	if unescaped, err := url.QueryUnescape(rawKey); err == nil && unescaped != rawKey {
-		return containsSensitiveSubstring(unescaped, sensitiveQuerySubstrings)
+		return containsSensitiveSubstring(unescaped, sensitiveKeySubstrings)
 	}
 	return false
 }
@@ -264,4 +257,80 @@ func sanitizeRawQueryPair(pair string) (string, bool) {
 		return k + "=" + redactedExportMarker, true
 	}
 	return pair, false
+}
+
+// sanitizeRawText scrubs sensitive JSON key/value fragments (including embedded
+// valid JSON strings and truncated malformed JSON) and query/form key=value pairs
+// without altering unrelated synthetic inputs such as truncated IDs or form params.
+func sanitizeRawText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		if (containsSensitiveSubstring(trimmed, sensitiveKeySubstrings) || strings.Contains(trimmed, `\u`)) && json.Valid([]byte(trimmed)) {
+			if parsed, err := decodeJSONNumber([]byte(trimmed)); err == nil {
+				if b, err := json.Marshal(sanitizeNormalized(parsed)); err == nil {
+					return string(b)
+				}
+			}
+		}
+		return rawJSONKeyValueRE.ReplaceAllStringFunc(raw, redactRawJSONMatch)
+	}
+	out := raw
+	if strings.Contains(out, `"`) && strings.Contains(out, `:`) {
+		out = rawJSONKeyValueRE.ReplaceAllStringFunc(out, redactRawJSONMatch)
+	}
+	if strings.Contains(out, "=") {
+		out = sanitizeRawQuery(out)
+	}
+	return out
+}
+
+func redactRawJSONMatch(match string) string {
+	parts := rawJSONKeyValueRE.FindStringSubmatch(match)
+	if len(parts) < 3 {
+		return match
+	}
+	key := parts[1]
+	if unquoted, err := strconvUnquoteJSONKey(key); err == nil {
+		key = unquoted
+	}
+	if !isSensitiveField(key) {
+		return match
+	}
+	return `"` + parts[1] + `"` + parts[2] + `"` + redactedExportMarker + `"`
+}
+
+func strconvUnquoteJSONKey(escaped string) (string, error) {
+	var s string
+	err := json.Unmarshal([]byte(`"`+escaped+`"`), &s)
+	return s, err
+}
+
+// sanitizeExportURL redacts sensitive query parameters and userinfo passwords
+// from a URL or literal path+query string before writing it into exported steps.
+func sanitizeExportURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	beforeFrag, frag, hasFrag := strings.Cut(raw, "#")
+	base, query, hasQuery := strings.Cut(beforeFrag, "?")
+	if u, err := url.Parse(base); err == nil && u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			u.User = url.UserPassword(u.User.Username(), redactedExportMarker)
+			base = u.String()
+		}
+	}
+	var b strings.Builder
+	b.WriteString(base)
+	if hasQuery {
+		b.WriteByte('?')
+		b.WriteString(sanitizeRawQuery(query))
+	}
+	if hasFrag {
+		b.WriteByte('#')
+		b.WriteString(frag)
+	}
+	return b.String()
 }

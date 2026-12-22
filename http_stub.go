@@ -193,10 +193,14 @@ func GivenHTTP[Env any](stubOf func(*Env) *HTTPStub, desc, method, urlPattern st
 	if resp.To != "" {
 		text = fmt.Sprintf("%s (`%s`)", desc, resp.To)
 	}
+	exportedPattern := exportHTTPPattern(urlPattern)
+	if !strings.HasPrefix(urlPattern, regexpPatternPrefix) {
+		exportedPattern = sanitizeExportURL(exportedPattern)
+	}
 	exp := &ExportedStep{
 		Kind:    "given",
 		Text:    text,
-		HTTPOut: fmt.Sprintf("%s %s", upper, exportHTTPPattern(urlPattern)),
+		HTTPOut: fmt.Sprintf("%s %s", upper, exportedPattern),
 	}
 	if !resp.Timeout && resp.Err == nil {
 		if resp.Body != nil {

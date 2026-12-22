@@ -85,11 +85,12 @@ func TestOpenRequiresDatabaseURLAndValidPrefix(t *testing.T) {
 
 	// Non-positive MaxConns fails fast before connecting.
 	for _, bad := range []int32{0, -1} {
-		if _, err := pgtest.Open(context.Background(), "unit", nil,
+		_, err := pgtest.Open(context.Background(), "unit", nil,
 			pgtest.WithBaseURL("postgres://localhost:5432/db"),
 			pgtest.WithMaxConns(bad),
-		); err == nil {
-			t.Errorf("expected error for WithMaxConns(%d)", bad)
+		)
+		if err == nil || !strings.Contains(err.Error(), "invalid maxConns") {
+			t.Errorf("WithMaxConns(%d) err = %v, want invalid maxConns error", bad, err)
 		}
 	}
 }

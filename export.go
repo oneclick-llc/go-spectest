@@ -156,7 +156,7 @@ func buildOutboundHTTPSteps[Env any](checks []Check[Env], res StepResult) []Expo
 		}
 		endpoint := strings.ToUpper(rec.Method) + " " + rec.Path
 		if rec.Path == "" {
-			endpoint = strings.ToUpper(rec.Method) + " " + rec.URL
+			endpoint = strings.ToUpper(rec.Method) + " " + sanitizeExportURL(rec.URL)
 		}
 		step := ExportedStep{
 			Kind:    "then",
@@ -365,10 +365,16 @@ func isFormContentType(headers KV) bool {
 }
 
 func isFormContentTypeHeader(headers http.Header) bool {
-	if headers == nil {
-		return false
+	for k, vals := range headers {
+		if strings.EqualFold(k, "Content-Type") {
+			for _, v := range vals {
+				if hasFormMediaType(v) {
+					return true
+				}
+			}
+		}
 	}
-	return hasFormMediaType(headers.Get("Content-Type"))
+	return false
 }
 
 func hasFormMediaType(contentType string) bool {
