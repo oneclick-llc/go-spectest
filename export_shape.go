@@ -14,8 +14,10 @@ var sensitiveHeaderSubstrings = []string{
 	"token",
 	"cookie",
 	"secret",
-	"api-key",
+	"apikey",
 }
+
+var headerNormalizer = strings.NewReplacer("-", "", "_", "")
 
 // ComputeShape flattens a JSON-compatible value into field-path -> JSON type pairs:
 //   - nested objects use dot paths ("locale.en.message": "string")
@@ -57,9 +59,6 @@ func walkShape(v any, prefix string, types map[string]string) {
 			walkShape(item, path, types)
 		}
 	case []any:
-		if prefix == "" {
-			return
-		}
 		for _, item := range x {
 			if _, isObj := item.(map[string]any); isObj {
 				walkShape(item, prefix+"[]", types)
@@ -105,9 +104,9 @@ func SanitizeHeaders(headers map[string]string) map[string]string {
 }
 
 func isSensitiveHeader(name string) bool {
-	lower := strings.ToLower(name)
+	normalized := headerNormalizer.Replace(strings.ToLower(name))
 	for _, sub := range sensitiveHeaderSubstrings {
-		if strings.Contains(lower, sub) {
+		if strings.Contains(normalized, sub) {
 			return true
 		}
 	}

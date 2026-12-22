@@ -144,7 +144,7 @@ func buildOutboundHTTPSteps[Env any](checks []Check[Env], res StepResult) []Expo
 		target := rec.To
 		if target == "" {
 			for _, chk := range checks {
-				if chk.httpOut != nil && matchHTTPPattern(chk.httpOut.Method, chk.httpOut.URLPattern, rec.Method, rec.URL, rec.Path) {
+				if chk.httpOut != nil && chk.httpOut.Match(rec) {
 					target = chk.httpOut.Target
 					break
 				}
@@ -214,7 +214,8 @@ func buildWhenHTTPStep[Env any](req Request[Env]) ExportedStep {
 		step.Data = nil
 	}
 	var shaped any = params
-	if body, ok := data["body"].(map[string]any); ok {
+	switch body := data["body"].(type) {
+	case map[string]any, []any:
 		shaped = body
 	}
 	if shape := ComputeShape(shaped); len(shape) > 0 {
@@ -232,9 +233,8 @@ func buildThenHTTPStep(meaning string, res StepResult) ExportedStep {
 	step.HTTPResponse = &status
 	step.Text = fmt.Sprintf("HTTP %d — %s", status, meaning)
 	if len(res.Body) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(res.Body))
-		dec.UseNumber()
-		if err := dec.Decode(&step.Data); err == nil {
+		if val, err := decodeJSONNumber(res.Body); err == nil {
+			step.Data = val
 			if shape := ComputeShape(step.Data); len(shape) > 0 {
 				step.Shapes = []map[string]string{shape}
 			}
@@ -250,8 +250,11 @@ func buildWhenKafkaStep[Env any](req Request[Env]) ExportedStep {
 
 	for _, msg := range req.Messages {
 		payload := msg.Payload
-		if rawStr, ok := payload.(string); ok {
-			payload = decodeExportString(rawStr)
+		switch raw := payload.(type) {
+		case string:
+			payload = decodeExportString(raw)
+		case []byte:
+			payload = decodeExportPayload(raw)
 		}
 		shapes = append(shapes, ComputeShape(payload))
 		payloads = append(payloads, payload)
@@ -277,8 +280,11 @@ func buildWhenKafkaStep[Env any](req Request[Env]) ExportedStep {
 }
 
 func decodeExportPayload(raw []byte) any {
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil
+	}
+	if len(raw) == 0 {
+		return ""
 	}
 	if json.Valid(raw) {
 		if val, err := decodeJSONNumber(raw); err == nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"time"
 )
@@ -44,9 +45,9 @@ func (m KafkaMessage) WithKey(key string) KafkaMessage {
 	return m
 }
 
-// WithHeaders attaches headers to the KafkaMessage.
+// WithHeaders attaches headers to the KafkaMessage (preserving exact header key casing).
 func (m KafkaMessage) WithHeaders(headers KV) KafkaMessage {
-	m.Headers = mergeHeaders([]KV{m.Headers, headers})
+	m.Headers = mergeKafkaHeaders([]KV{m.Headers, headers})
 	return m
 }
 
@@ -135,10 +136,12 @@ func (r Request[Env]) IsZero() bool {
 // HTTP builds an HTTP Request. A nil body sends empty; string or []byte bodies are sent as-is;
 // any other value is JSON-marshaled (defaulting Content-Type to application/json if unset).
 func HTTP[Env any](method, uri string, body any, headers ...KV) Request[Env] {
-	merged := mergeHeaders(headers)
+	merged := mergeHTTPHeaders(headers)
 	rawBody, jsonEncoded := encodeHTTPBody(body)
-	if jsonEncoded && !hasHeaderFold(merged, "Content-Type") {
-		merged["Content-Type"] = "application/json"
+	if jsonEncoded {
+		if _, ok := merged["Content-Type"]; !ok {
+			merged["Content-Type"] = "application/json"
+		}
 	}
 	return Request[Env]{
 		Kind:    RequestHTTP,
@@ -193,21 +196,22 @@ func Run[Env any](name string, fn func(context.Context, *Env) error) Request[Env
 	}
 }
 
-func mergeHeaders(headers []KV) KV {
+func mergeHTTPHeaders(headers []KV) KV {
+	out := KV{}
+	for _, h := range headers {
+		for k, v := range h {
+			out[textproto.CanonicalMIMEHeaderKey(k)] = v
+		}
+	}
+	return out
+}
+
+func mergeKafkaHeaders(headers []KV) KV {
 	out := KV{}
 	for _, h := range headers {
 		maps.Copy(out, h)
 	}
 	return out
-}
-
-func hasHeaderFold(headers KV, name string) bool {
-	for k := range headers {
-		if strings.EqualFold(k, name) {
-			return true
-		}
-	}
-	return false
 }
 
 func encodeHTTPBody(body any) (string, bool) {

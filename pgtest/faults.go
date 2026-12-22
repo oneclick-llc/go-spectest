@@ -15,8 +15,9 @@ import (
 	"github.com/oneclick-llc/go-spectest"
 )
 
-// QueryCounter implements pgxpool.AcquireTracer and pgx.QueryTracer to count
-// database operations (including failed connection attempts) thread-safely.
+// QueryCounter implements pgx.QueryTracer, pgx.BatchTracer, pgx.CopyFromTracer,
+// and pgxpool.AcquireTracer to count executed SQL operations and failed pool
+// acquire attempts thread-safely.
 type QueryCounter struct {
 	count atomic.Int64
 }
@@ -42,26 +43,54 @@ func (c *QueryCounter) Reset() {
 	c.count.Store(0)
 }
 
-// TraceAcquireStart increments the counter once per pool Acquire attempt.
-func (c *QueryCounter) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
-	c.count.Add(1)
+// TraceAcquireStart satisfies pgxpool.AcquireTracer.
+func (*QueryCounter) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
 	return ctx
 }
 
-// TraceAcquireEnd satisfies pgxpool.AcquireTracer.
-func (*QueryCounter) TraceAcquireEnd(context.Context, *pgxpool.Pool, pgxpool.TraceAcquireEndData) {}
+// TraceAcquireEnd increments the counter when a pool acquire attempt fails (e.g. outage/ECONNREFUSED).
+func (c *QueryCounter) TraceAcquireEnd(_ context.Context, _ *pgxpool.Pool, data pgxpool.TraceAcquireEndData) {
+	if data.Err != nil {
+		c.count.Add(1)
+	}
+}
 
-// TraceQueryStart satisfies pgx.QueryTracer.
-func (*QueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+// TraceQueryStart increments the counter for each SQL query executed.
+func (c *QueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.count.Add(1)
 	return ctx
 }
 
 // TraceQueryEnd satisfies pgx.QueryTracer.
 func (*QueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// TraceBatchStart satisfies pgx.BatchTracer.
+func (*QueryCounter) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return ctx
+}
+
+// TraceBatchQuery increments the counter for each query in a pgx.Batch.
+func (c *QueryCounter) TraceBatchQuery(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchQueryData) {
+	c.count.Add(1)
+}
+
+// TraceBatchEnd satisfies pgx.BatchTracer.
+func (*QueryCounter) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+// TraceCopyFromStart increments the counter for each CopyFrom operation.
+func (c *QueryCounter) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceCopyFromStartData) context.Context {
+	c.count.Add(1)
+	return ctx
+}
+
+// TraceCopyFromEnd satisfies pgx.CopyFromTracer.
+func (*QueryCounter) TraceCopyFromEnd(context.Context, *pgx.Conn, pgx.TraceCopyFromEndData) {}
+
 var (
-	_ pgxpool.AcquireTracer = (*QueryCounter)(nil)
 	_ pgx.QueryTracer       = (*QueryCounter)(nil)
+	_ pgx.BatchTracer       = (*QueryCounter)(nil)
+	_ pgx.CopyFromTracer    = (*QueryCounter)(nil)
+	_ pgxpool.AcquireTracer = (*QueryCounter)(nil)
 )
 
 // FaultPoolConfig clones base's pool configuration and applies optional fault injection:
@@ -93,11 +122,15 @@ func FaultPoolConfig(base *pgxpool.Pool, failure spectest.DependencyFailure, que
 // so queries on another pool block until their deadline expires. Call unlock to roll back
 // the holding transaction and release the lock.
 func LockTableTimeout(ctx context.Context, adminPool *pgxpool.Pool, table string) (unlock func(), err error) {
+	quoted, err := sanitizeTable(table)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := adminPool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin lock transaction: %w", err)
 	}
-	if _, err := tx.Exec(ctx, "LOCK TABLE "+sanitizeTable(table)+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+	if _, err := tx.Exec(ctx, "LOCK TABLE "+quoted+" IN ACCESS EXCLUSIVE MODE"); err != nil {
 		_ = tx.Rollback(ctx)
 		return nil, fmt.Errorf("lock table %s: %w", table, err)
 	}
@@ -114,16 +147,24 @@ func LockTableTimeout(ctx context.Context, adminPool *pgxpool.Pool, table string
 // AddRejectCheck adds a NOT VALID CHECK constraint to table so subsequent matching writes
 // fail mid-transaction while leaving pre-existing fixture rows intact.
 func AddRejectCheck(ctx context.Context, pool *pgxpool.Pool, table, constraintName, checkSQL string) error {
+	quoted, err := sanitizeTable(table)
+	if err != nil {
+		return err
+	}
 	sql := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s) NOT VALID",
-		sanitizeTable(table), pgx.Identifier{constraintName}.Sanitize(), checkSQL)
-	_, err := pool.Exec(ctx, sql)
+		quoted, pgx.Identifier{constraintName}.Sanitize(), checkSQL)
+	_, err = pool.Exec(ctx, sql)
 	return err
 }
 
 // DropConstraint drops a constraint from table if it exists.
 func DropConstraint(ctx context.Context, pool *pgxpool.Pool, table, constraintName string) error {
+	quoted, err := sanitizeTable(table)
+	if err != nil {
+		return err
+	}
 	sql := fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT IF EXISTS %s",
-		sanitizeTable(table), pgx.Identifier{constraintName}.Sanitize())
-	_, err := pool.Exec(ctx, sql)
+		quoted, pgx.Identifier{constraintName}.Sanitize())
+	_, err = pool.Exec(ctx, sql)
 	return err
 }

@@ -1,8 +1,10 @@
 package spectest
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"time"
 )
@@ -167,27 +169,27 @@ func (k *KafkaOut) Produce(_ context.Context, topic string, key, payload []byte)
 	if err := DependencyError(k.failure); err != nil {
 		return err
 	}
-	var keyCopy, payloadCopy []byte
-	if key != nil {
-		keyCopy = append([]byte(nil), key...)
-	}
-	if payload != nil {
-		payloadCopy = append([]byte(nil), payload...)
-	}
 	k.records = append(k.records, PublishedRecord{
 		Topic:   topic,
-		Key:     keyCopy,
-		Payload: payloadCopy,
+		Key:     bytes.Clone(key),
+		Payload: bytes.Clone(payload),
 	})
 	return nil
 }
 
-// Records returns a non-nil copy of all published records since the last Reset.
+// Records returns a deep-cloned non-nil slice of all published records since the last Reset.
 func (k *KafkaOut) Records() []PublishedRecord {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	out := make([]PublishedRecord, len(k.records))
-	copy(out, k.records)
+	for i, rec := range k.records {
+		out[i] = PublishedRecord{
+			Topic:   rec.Topic,
+			Key:     bytes.Clone(rec.Key),
+			Payload: bytes.Clone(rec.Payload),
+			Headers: maps.Clone(rec.Headers),
+		}
+	}
 	return out
 }
 

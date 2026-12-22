@@ -75,10 +75,8 @@ func GivenStep[Env any](desc string, fn func(context.Context, *Env) error) Setup
 }
 
 type httpOutCheckMeta struct {
-	Method     string
-	URLPattern string
-	Target     string
-	Body       any
+	Target string
+	Match  func(RecordedHTTPRequest) bool
 }
 
 // Check defines a single assertion evaluated against a step's environment and result.

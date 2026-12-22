@@ -199,19 +199,48 @@ func WithCount(n int) HTTPExpectOption {
 	}
 }
 
+const regexpPatternPrefix = "re:"
+
+// Regexp wraps a regular expression for use with HTTPStub.Stub, GivenHTTP,
+// HTTPRequest, and NoHTTPRequest. It panics eagerly if expr is not a valid regexp.
+func Regexp(expr string) string {
+	regexp.MustCompile(expr)
+	return regexpPatternPrefix + expr
+}
+
+func compileHTTPPattern(pattern string) *regexp.Regexp {
+	expr, isRegex := strings.CutPrefix(pattern, regexpPatternPrefix)
+	if !isRegex {
+		return nil
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		panic(fmt.Sprintf("spectest: invalid HTTP regexp pattern %q: %v", pattern, err))
+	}
+	return re
+}
+
+func exportHTTPPattern(pattern string) string {
+	return strings.TrimPrefix(pattern, regexpPatternPrefix)
+}
+
 // HTTPRequest asserts that one (or WithCount) matching outbound HTTP request was made.
+// Literal urlPattern strings match exact URL, exact path, or exact path+query ("*" matches all).
+// Pass Regexp(expr) for regular-expression matching.
 func HTTPRequest[Env any](method, urlPattern string, opts ...HTTPExpectOption) Check[Env] {
+	re := compileHTTPPattern(urlPattern)
 	cfg := httpExpectConfig{}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
 	var meta *httpOutCheckMeta
-	if cfg.target != "" {
+	if cfg.target != "" && !(cfg.hasCount && cfg.wantCount == 0) {
 		meta = &httpOutCheckMeta{
-			Method:     strings.ToUpper(method),
-			URLPattern: urlPattern,
-			Target:     cfg.target,
-			Body:       cfg.body,
+			Target: cfg.target,
+			Match: func(rec RecordedHTTPRequest) bool {
+				return matchCompiledHTTPPattern(method, urlPattern, re, rec.Method, rec.URL, rec.Path) &&
+					verifyOutboundHTTP(rec, cfg) == nil
+			},
 		}
 	}
 	label := fmt.Sprintf("HTTP %s %s", strings.ToUpper(method), urlPattern)
@@ -224,7 +253,7 @@ func HTTPRequest[Env any](method, urlPattern string, opts ...HTTPExpectOption) C
 			}
 			var candidates []RecordedHTTPRequest
 			for _, rec := range *res.HTTPRequests {
-				if matchHTTPPattern(method, urlPattern, rec.Method, rec.URL, rec.Path) {
+				if matchCompiledHTTPPattern(method, urlPattern, re, rec.Method, rec.URL, rec.Path) {
 					candidates = append(candidates, rec)
 				}
 			}
@@ -282,6 +311,7 @@ func verifyOutboundHTTP(rec RecordedHTTPRequest, cfg httpExpectConfig) error {
 
 // NoHTTPRequest asserts that no outbound HTTP request matched method and urlPattern.
 func NoHTTPRequest[Env any](method, urlPattern string) Check[Env] {
+	re := compileHTTPPattern(urlPattern)
 	label := fmt.Sprintf("HTTP %s %s", strings.ToUpper(method), urlPattern)
 	return Check[Env]{
 		Desc: "no outbound " + label,
@@ -291,7 +321,7 @@ func NoHTTPRequest[Env any](method, urlPattern string) Check[Env] {
 			}
 			count := 0
 			for _, rec := range *res.HTTPRequests {
-				if matchHTTPPattern(method, urlPattern, rec.Method, rec.URL, rec.Path) {
+				if matchCompiledHTTPPattern(method, urlPattern, re, rec.Method, rec.URL, rec.Path) {
 					count++
 				}
 			}
@@ -303,12 +333,15 @@ func NoHTTPRequest[Env any](method, urlPattern string) Check[Env] {
 	}
 }
 
-func matchHTTPPattern(wantMethod, pattern, gotMethod, gotURL, gotPath string) bool {
+func matchCompiledHTTPPattern(wantMethod, pattern string, re *regexp.Regexp, gotMethod, gotURL, gotPath string) bool {
 	if wantMethod != "" && wantMethod != "*" && !strings.EqualFold(wantMethod, gotMethod) {
 		return false
 	}
 	if pattern == "" || pattern == "*" {
 		return true
+	}
+	if re != nil {
+		return re.MatchString(gotURL) || re.MatchString(gotPath)
 	}
 	if gotURL == pattern || gotPath == pattern {
 		return true
@@ -316,9 +349,5 @@ func matchHTTPPattern(wantMethod, pattern, gotMethod, gotURL, gotPath string) bo
 	if u, err := url.Parse(gotURL); err == nil && u.RequestURI() == pattern {
 		return true
 	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return false
-	}
-	return re.MatchString(gotURL) || re.MatchString(gotPath)
+	return false
 }

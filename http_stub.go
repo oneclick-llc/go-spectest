@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -25,6 +26,7 @@ type HTTPStubResponse struct {
 type httpStubEntry struct {
 	method     string
 	urlPattern string
+	re         *regexp.Regexp
 	responses  []HTTPStubResponse
 	calls      int
 }
@@ -42,9 +44,12 @@ func NewHTTPStub() *HTTPStub {
 }
 
 // Stub registers a response for outbound requests matching method and urlPattern.
+// Literal urlPattern strings match exact URL, exact path, or exact path+query ("*" matches all).
+// Pass Regexp(expr) for regular-expression matching.
 // Calling Stub multiple times for the same (method, urlPattern) queues sequential
 // responses, with the last response remaining reusable for subsequent calls.
 func (h *HTTPStub) Stub(method, urlPattern string, resp HTTPStubResponse) {
+	re := compileHTTPPattern(urlPattern)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	upper := strings.ToUpper(method)
@@ -57,6 +62,7 @@ func (h *HTTPStub) Stub(method, urlPattern string, resp HTTPStubResponse) {
 	h.stubs = append(h.stubs, &httpStubEntry{
 		method:     upper,
 		urlPattern: urlPattern,
+		re:         re,
 		responses:  []HTTPStubResponse{resp},
 	})
 }
@@ -79,7 +85,7 @@ func (h *HTTPStub) RoundTrip(req *http.Request) (*http.Response, error) {
 	h.mu.Lock()
 	var matched *httpStubEntry
 	for _, entry := range h.stubs {
-		if matchHTTPPattern(entry.method, entry.urlPattern, req.Method, reqURL, reqPath) {
+		if matchCompiledHTTPPattern(entry.method, entry.urlPattern, entry.re, req.Method, reqURL, reqPath) {
 			matched = entry
 			break
 		}
@@ -152,12 +158,21 @@ func (h *HTTPStub) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-// Requests returns a non-nil copy of all recorded outbound HTTP requests since ResetRequests.
+// Requests returns a deep-cloned non-nil slice of all recorded outbound HTTP requests since ResetRequests.
 func (h *HTTPStub) Requests() []RecordedHTTPRequest {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	out := make([]RecordedHTTPRequest, len(h.requests))
-	copy(out, h.requests)
+	for i, rec := range h.requests {
+		out[i] = RecordedHTTPRequest{
+			Method: rec.Method,
+			URL:    rec.URL,
+			Path:   rec.Path,
+			Header: rec.Header.Clone(),
+			Body:   bytes.Clone(rec.Body),
+			To:     rec.To,
+		}
+	}
 	return out
 }
 
@@ -172,6 +187,7 @@ func (h *HTTPStub) ResetRequests() {
 // stitch-use-cases compatible export metadata (http_out, to, http_response, shapes).
 func GivenHTTP[Env any](stubOf func(*Env) *HTTPStub, desc, method, urlPattern string, resp HTTPStubResponse) Setup[Env] {
 	requireDescription("HTTP stub description", desc)
+	compileHTTPPattern(urlPattern)
 	upper := strings.ToUpper(method)
 	text := desc
 	if resp.To != "" {
@@ -180,7 +196,7 @@ func GivenHTTP[Env any](stubOf func(*Env) *HTTPStub, desc, method, urlPattern st
 	exp := &ExportedStep{
 		Kind:    "given",
 		Text:    text,
-		HTTPOut: fmt.Sprintf("%s %s", upper, urlPattern),
+		HTTPOut: fmt.Sprintf("%s %s", upper, exportHTTPPattern(urlPattern)),
 	}
 	if !resp.Timeout && resp.Err == nil {
 		if resp.Body != nil {

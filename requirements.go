@@ -16,7 +16,11 @@ type Requirement struct {
 	Text string
 }
 
-var requirementLine = regexp.MustCompile(`^([A-Z]+-[0-9][0-9.]*)\.\s+(.+)$`)
+var (
+	requirementLine  = regexp.MustCompile(`^([A-Z]+-[0-9][0-9.]*)\.\s+(.+)$`)
+	nestedMissingDot = regexp.MustCompile(`^([A-Z]+-[0-9]+\.[0-9.]+)\s+\S`)
+	topMissingDot    = regexp.MustCompile(`^(([A-Z]+)-[0-9]+)\s+\S`)
+)
 
 // ReadRequirements parses numbered requirements from a behavior.md Markdown stream.
 // Section headings ("## PREFIX-1. ...") must use top-level IDs, act as valid parents
@@ -25,6 +29,7 @@ var requirementLine = regexp.MustCompile(`^([A-Z]+-[0-9][0-9.]*)\.\s+(.+)$`)
 func ReadRequirements(r io.Reader) ([]Requirement, error) {
 	var requirements []Requirement
 	seen := map[RequirementID]int{}
+	seenPrefixes := map[string]bool{}
 	scanner := bufio.NewScanner(r)
 	line := 0
 	for scanner.Scan() {
@@ -32,6 +37,12 @@ func ReadRequirements(r io.Reader) ([]Requirement, error) {
 		text, heading := strings.CutPrefix(scanner.Text(), "## ")
 		match := requirementLine.FindStringSubmatch(text)
 		if match == nil {
+			if m := nestedMissingDot.FindStringSubmatch(text); m != nil {
+				return nil, fmt.Errorf("line %d: requirement %s is missing a trailing period", line, m[1])
+			}
+			if m := topMissingDot.FindStringSubmatch(text); m != nil && (heading || seenPrefixes[m[2]]) {
+				return nil, fmt.Errorf("line %d: requirement %s is missing a trailing period", line, m[1])
+			}
 			continue
 		}
 		id, err := ParseRequirementID(match[1])
@@ -42,6 +53,9 @@ func ReadRequirements(r io.Reader) ([]Requirement, error) {
 			return nil, fmt.Errorf("line %d: duplicate requirement %s (first at line %d)", line, id, previous)
 		}
 		seen[id] = line
+		if prefix, _, ok := strings.Cut(string(id), "-"); ok {
+			seenPrefixes[prefix] = true
+		}
 		if heading {
 			if strings.Contains(string(id), ".") {
 				return nil, fmt.Errorf("line %d: section heading %s needs a top-level ID", line, id)
@@ -78,11 +92,23 @@ func ValidateFeatures[Env any](reqs []Requirement, features []Feature[Env]) erro
 	}
 	for _, feature := range features {
 		for _, scenario := range feature.Specs {
+			if len(scenario.Steps) == 0 {
+				return fmt.Errorf("%s / %s: scenario needs at least one When request", feature.Name, scenario.Name)
+			}
 			if !feature.Infrastructure && len(scenario.Steps) > 1 {
 				return fmt.Errorf("%s / %s: business specs allow one When request, got %d",
 					feature.Name, scenario.Name, len(scenario.Steps))
 			}
-			for _, step := range scenario.Steps {
+			for stepIdx, step := range scenario.Steps {
+				if step.Request.IsZero() {
+					return fmt.Errorf("%s / %s (step %d): empty or incomplete When request", feature.Name, scenario.Name, stepIdx+1)
+				}
+				if strings.TrimSpace(step.Meaning) == "" {
+					return fmt.Errorf("%s / %s (step %d): missing Then description", feature.Name, scenario.Name, stepIdx+1)
+				}
+				if len(step.Checks) == 0 {
+					return fmt.Errorf("%s / %s (step %d): missing Expect checks", feature.Name, scenario.Name, stepIdx+1)
+				}
 				if !feature.Infrastructure && len(step.Requirements) == 0 {
 					return fmt.Errorf("%s / %s: missing Covers requirements", feature.Name, scenario.Name)
 				}
@@ -125,15 +151,12 @@ func printCoverageStyled[Env any](out io.Writer, reqs []Requirement, outcomes []
 			if oc.Infrastructure && !includeInfrastructure {
 				continue
 			}
-			for _, step := range oc.Scenario.Steps {
+			for stepIdx, step := range oc.Scenario.Steps {
 				if !slices.Contains(step.Requirements, req.ID) {
 					continue
 				}
 				linked = true
-				state := p.green("PASS")
-				if len(oc.Failures) > 0 {
-					state = p.red("FAIL")
-				}
+				state := stepCoverageState(oc, stepIdx, p)
 				fmt.Fprintf(writer, "%s\t%s\t%s / %s\t%s\n", req.ID, state, oc.Feature, oc.Scenario.Name, step.Meaning)
 			}
 		}
@@ -153,4 +176,17 @@ func DescribeRequirements(ids []RequirementID) string {
 		parts[i] = string(id)
 	}
 	return strings.Join(parts, ", ")
+}
+
+func stepCoverageState[Env any](oc ScenarioOutcome[Env], stepIdx int, p palette) string {
+	if len(oc.Failures) == 0 {
+		return p.green("PASS")
+	}
+	if stepIdx < oc.FailedStep && stepIdx < len(oc.Results) {
+		return p.green("PASS")
+	}
+	if stepIdx == oc.FailedStep {
+		return p.red("FAIL")
+	}
+	return p.yellow("NOT_RUN")
 }

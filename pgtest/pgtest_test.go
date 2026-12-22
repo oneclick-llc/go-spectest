@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/oneclick-llc/go-spectest"
 	"github.com/oneclick-llc/go-spectest/pgtest"
@@ -38,7 +40,7 @@ func TestQueryCounterConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 100 {
-				counter.TraceAcquireStart(context.Background(), nil, pgxpool.TraceAcquireStartData{})
+				counter.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{})
 			}
 		}()
 	}
@@ -46,8 +48,17 @@ func TestQueryCounterConcurrent(t *testing.T) {
 	if got := counter.Count(); got != 1000 {
 		t.Fatalf("Count() = %d, want 1000", got)
 	}
-	if ptr := counter.CountPtr(); ptr == nil || *ptr != 1000 {
-		t.Fatalf("CountPtr() = %v, want 1000", ptr)
+	// Batch, CopyFrom, and failed Acquire increment; successful Acquire does not double-count.
+	counter.TraceBatchQuery(context.Background(), nil, pgx.TraceBatchQueryData{})
+	counter.TraceCopyFromStart(context.Background(), nil, pgx.TraceCopyFromStartData{})
+	counter.TraceAcquireStart(context.Background(), nil, pgxpool.TraceAcquireStartData{})
+	counter.TraceAcquireEnd(context.Background(), nil, pgxpool.TraceAcquireEndData{Err: nil})
+	counter.TraceAcquireEnd(context.Background(), nil, pgxpool.TraceAcquireEndData{Err: syscall.ECONNREFUSED})
+	if got := counter.Count(); got != 1003 {
+		t.Fatalf("Count() = %d, want 1003", got)
+	}
+	if ptr := counter.CountPtr(); ptr == nil || *ptr != 1003 {
+		t.Fatalf("CountPtr() = %v, want 1003", ptr)
 	}
 	counter.Reset()
 	if got := counter.Count(); got != 0 {
@@ -55,10 +66,30 @@ func TestQueryCounterConcurrent(t *testing.T) {
 	}
 }
 
-func TestOpenRequiresDatabaseURL(t *testing.T) {
+func TestOpenRequiresDatabaseURLAndValidPrefix(t *testing.T) {
 	t.Setenv("TEST_DATABASE_URL", "")
 	if _, err := pgtest.Open(context.Background(), "unit", nil); err == nil {
 		t.Fatal("expected error when TEST_DATABASE_URL is unset")
+	}
+
+	// Prefix validation rejects injection and over-long prefixes before connecting.
+	for _, bad := range []string{"bad,public", `bad"quote`, "bad space", strings.Repeat("x", 40)} {
+		if _, err := pgtest.Open(context.Background(), bad, nil, pgtest.WithBaseURL("postgres://localhost:5432/db")); err == nil {
+			t.Errorf("expected prefix error for %q", bad)
+		}
+	}
+}
+
+func TestTruncateRejectsForeignSchema(t *testing.T) {
+	s := &pgtest.Schema{Name: "specs_isolated"}
+	if err := s.Truncate(context.Background(), "public.items"); err == nil || !strings.Contains(err.Error(), "outside isolated schema") {
+		t.Fatalf("expected foreign schema rejection, got %v", err)
+	}
+	if err := s.Truncate(context.Background(), "a.b.c"); err == nil {
+		t.Fatal("expected error for 3-part table identifier")
+	}
+	if err := s.Truncate(context.Background(), ""); err == nil {
+		t.Fatal("expected error for empty table identifier")
 	}
 }
 
@@ -101,8 +132,27 @@ func TestIntegrationSchemaAndFaults(t *testing.T) {
 		t.Fatalf("expected count=1 queries=1, got count=%d queries=%d", count, counter.Count())
 	}
 
-	// FailureUnavailable returns ECONNREFUSED
-	downCfg := pgtest.FaultPoolConfig(s.Pool, spectest.FailureUnavailable, false, nil)
+	// Multi-query transaction + reused connection after Reset() counts every SQL query.
+	counter.Reset()
+	tx, err := countedPool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM items`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if counter.Count() < 3 {
+		t.Fatalf("expected multi-query tx to count >= 3 queries, got %d", counter.Count())
+	}
+
+	// FailureUnavailable returns ECONNREFUSED and still increments QueryCounter via TraceAcquireEnd.
+	downCounter := pgtest.NewQueryCounter()
+	downCfg := pgtest.FaultPoolConfig(s.Pool, spectest.FailureUnavailable, false, downCounter)
 	downPool, err := pgxpool.NewWithConfig(ctx, downCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -110,6 +160,9 @@ func TestIntegrationSchemaAndFaults(t *testing.T) {
 	defer downPool.Close()
 	if err := downPool.Ping(ctx); !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Fatalf("expected ECONNREFUSED, got %v", err)
+	}
+	if downCounter.Count() < 1 {
+		t.Fatalf("expected failed acquire to increment QueryCounter, got %d", downCounter.Count())
 	}
 
 	// queryError redirects search_path to pg_catalog
@@ -147,11 +200,34 @@ func TestIntegrationSchemaAndFaults(t *testing.T) {
 		t.Fatalf("DropConstraint failed: %v", err)
 	}
 
-	// Truncate empties table and resets identity
+	// Truncate rejects foreign schema, empties table and resets identity.
+	if err := s.Truncate(ctx, "public.items"); err == nil {
+		t.Fatal("expected Truncate to reject public.items")
+	}
 	if err := s.Truncate(ctx, "items"); err != nil {
 		t.Fatalf("Truncate failed: %v", err)
 	}
 	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM items`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("expected 0 rows after Truncate, got count=%d err=%v", count, err)
+	}
+
+	// Panic inside migrateFn still drops the created schema cleanly.
+	var panickedSchema string
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = pgtest.Open(ctx, "panic_cleanup", func(_ context.Context, _, schema string) error {
+			panickedSchema = schema
+			panic("migrate boom")
+		})
+	}()
+	if panickedSchema == "" {
+		t.Fatal("expected migrateFn to have received schema name before panic")
+	}
+	var exists bool
+	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)`, panickedSchema).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	if exists {
+		t.Fatalf("expected schema %q to be dropped after panic in migrateFn", panickedSchema)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"net/url"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+const maxPGIdentifierBytes = 63
 
 type openConfig struct {
 	baseURL string
@@ -67,12 +70,12 @@ func Open(ctx context.Context, prefix string, migrateFn func(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(prefix) == "" {
-		prefix = "spectest"
+	name, err := buildSchemaName(prefix)
+	if err != nil {
+		return nil, err
 	}
-	name := prefix + "_" + strings.ToLower(rand.Text())
 	params := u.Query()
-	params.Set("search_path", name)
+	params.Set("search_path", pgx.Identifier{name}.Sanitize())
 	u.RawQuery = params.Encode()
 
 	cfg, err := pgxpool.ParseConfig(u.String())
@@ -90,6 +93,13 @@ func Open(ctx context.Context, prefix string, migrateFn func(ctx context.Context
 	}
 
 	s := &Schema{Name: name, URL: u.String(), admin: admin}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = s.Close()
+		}
+	}()
+
 	if migrateFn != nil {
 		if err := migrateFn(ctx, s.URL, s.Name); err != nil {
 			return nil, errors.Join(err, s.Close())
@@ -103,6 +113,7 @@ func Open(ctx context.Context, prefix string, migrateFn func(ctx context.Context
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
+	committed = true
 	return s, nil
 }
 
@@ -147,17 +158,66 @@ func (s *Schema) Close() error {
 	return errors.Join(dropErr, admin.Close(ctx))
 }
 
-// Truncate truncates the given tables with RESTART IDENTITY CASCADE using sanitized identifiers.
+// Truncate truncates the given tables inside s.Name with RESTART IDENTITY CASCADE.
+// Schema-qualified names targeting another schema are rejected.
 func (s *Schema) Truncate(ctx context.Context, tables ...string) error {
 	if len(tables) == 0 {
 		return nil
 	}
 	quoted := make([]string, len(tables))
 	for i, table := range tables {
-		quoted[i] = sanitizeTable(table)
+		q, err := s.qualifyTable(table)
+		if err != nil {
+			return err
+		}
+		quoted[i] = q
 	}
 	_, err := s.Pool.Exec(ctx, "TRUNCATE "+strings.Join(quoted, ", ")+" RESTART IDENTITY CASCADE")
 	return err
+}
+
+func (s *Schema) qualifyTable(table string) (string, error) {
+	if strings.TrimSpace(table) == "" {
+		return "", errors.New("table name must not be empty")
+	}
+	parts := strings.Split(table, ".")
+	switch len(parts) {
+	case 1:
+		return pgx.Identifier{s.Name, parts[0]}.Sanitize(), nil
+	case 2:
+		if parts[0] != s.Name {
+			return "", fmt.Errorf("table %q targets schema %q, outside isolated schema %q", table, parts[0], s.Name)
+		}
+		if strings.TrimSpace(parts[1]) == "" {
+			return "", fmt.Errorf("invalid table name %q", table)
+		}
+		return pgx.Identifier{s.Name, parts[1]}.Sanitize(), nil
+	default:
+		return "", fmt.Errorf("invalid table name %q", table)
+	}
+}
+
+func buildSchemaName(prefix string) (string, error) {
+	suffix := strings.ToLower(rand.Text())
+	if prefix == "" {
+		prefix = "spectest"
+	} else {
+		norm := strings.ToLower(prefix)
+		for i := range len(norm) {
+			c := norm[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+				return "", fmt.Errorf("invalid schema prefix %q: must contain only ASCII letters, digits, or underscores", prefix)
+			}
+		}
+		prefix = norm
+	}
+	name := prefix + "_" + suffix
+	if len(name) > maxPGIdentifierBytes {
+		maxPrefix := maxPGIdentifierBytes - 1 - len(suffix)
+		return "", fmt.Errorf("schema prefix %q is too long (%d bytes; max %d for %d-byte PostgreSQL identifier limit)",
+			prefix, len(prefix), maxPrefix, maxPGIdentifierBytes)
+	}
+	return name, nil
 }
 
 // SchemaLockID computes a deterministic positive int64 advisory lock ID from schema
@@ -172,7 +232,15 @@ func SchemaLockID(schema string) int64 {
 	return id
 }
 
-func sanitizeTable(table string) string {
+func sanitizeTable(table string) (string, error) {
+	if strings.TrimSpace(table) == "" {
+		return "", errors.New("table name must not be empty")
+	}
 	parts := strings.Split(table, ".")
-	return pgx.Identifier(parts).Sanitize()
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			return "", fmt.Errorf("invalid table name %q", table)
+		}
+	}
+	return pgx.Identifier(parts).Sanitize(), nil
 }

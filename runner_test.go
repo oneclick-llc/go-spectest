@@ -77,7 +77,7 @@ func TestStubsBehavior(t *testing.T) {
 	stub := spectest.NewHTTPStub()
 	stub.Stub("GET", "/v1/items", spectest.HTTPStubResponse{Status: 503, Body: "retry"})
 	stub.Stub("GET", "/v1/items", spectest.HTTPStubResponse{Status: 200, Body: map[string]any{"ok": true}, To: "catalog-svc"})
-	stub.Stub("POST", `^/v1/slow$`, spectest.HTTPStubResponse{Timeout: true})
+	stub.Stub("POST", spectest.Regexp(`^/v1/slow$`), spectest.HTTPStubResponse{Timeout: true})
 
 	client := &http.Client{Transport: stub}
 	r1, err := client.Get("http://internal/v1/items")

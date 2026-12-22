@@ -76,6 +76,21 @@ func TestRequestBuildersAndKafkaEncoding(t *testing.T) {
 		t.Fatalf("unexpected raw Post: body=%q headers=%v", rawPost.Body, rawPost.Headers)
 	}
 
+	// Canonical HTTP header merging: last header wins even when casing differs.
+	merged := spectest.Get[testEnv]("/items",
+		spectest.KV{"authorization": "Bearer old", "x-custom": "1"},
+		spectest.KV{"Authorization": "Bearer new"},
+	)
+	if len(merged.Headers) != 2 || merged.Headers["Authorization"] != "Bearer new" || merged.Headers["X-Custom"] != "1" {
+		t.Fatalf("unexpected canonical HTTP headers: %v", merged.Headers)
+	}
+
+	// Kafka headers preserve exact key casing.
+	kmsg := spectest.KafkaMsg("x").WithHeaders(spectest.KV{"trace_id": "1", "Trace_Id": "2"})
+	if len(kmsg.Headers) != 2 || kmsg.Headers["trace_id"] != "1" || kmsg.Headers["Trace_Id"] != "2" {
+		t.Fatalf("expected case-preserving Kafka headers, got %v", kmsg.Headers)
+	}
+
 	// EncodeKafkaPayload distinguishes nil tombstone from string "null" and JSON objects.
 	if raw := spectest.EncodeKafkaPayload(nil); raw != nil {
 		t.Fatalf("expected nil tombstone, got %q", raw)
@@ -238,5 +253,110 @@ func TestBuiltInChecksAndUnobservedFailures(t *testing.T) {
 	}
 	if err := spectest.EmptyBody[testEnv]().Fn(ctx, env, res); err == nil {
 		t.Error("EmptyBody should fail on non-empty body")
+	}
+}
+
+func TestHTTPPatternLiteralVsRegexp(t *testing.T) {
+	ctx := context.Background()
+	env := &testEnv{}
+
+	reqs := []spectest.RecordedHTTPRequest{
+		{Method: http.MethodGet, URL: "http://svc/v1/orders/10", Path: "/v1/orders/10"},
+		{Method: http.MethodGet, URL: "http://svc/v1/orders/archive", Path: "/v1/orders/archive"},
+	}
+	res := spectest.StepResult{HTTPRequests: &reqs}
+
+	// Literal patterns must NOT do substring/unanchored regexp matching.
+	if err := spectest.HTTPRequest[testEnv]("GET", "/v1/orders/1").Fn(ctx, env, res); err == nil {
+		t.Fatal("literal /v1/orders/1 must not match /v1/orders/10")
+	}
+	if err := spectest.HTTPRequest[testEnv]("GET", "/v1/orders").Fn(ctx, env, res); err == nil {
+		t.Fatal("literal /v1/orders must not match /v1/orders/archive")
+	}
+	if err := spectest.NoHTTPRequest[testEnv]("GET", "/v1/orders/1").Fn(ctx, env, res); err != nil {
+		t.Fatalf("NoHTTPRequest literal /v1/orders/1 should pass: %v", err)
+	}
+
+	// Explicit Regexp matches as expected.
+	if err := spectest.HTTPRequest[testEnv]("GET", spectest.Regexp(`^/v1/orders/\d+$`)).Fn(ctx, env, res); err != nil {
+		t.Fatalf("explicit Regexp should match /v1/orders/10: %v", err)
+	}
+
+	// Invalid regexp panics eagerly in Regexp, HTTPRequest, NoHTTPRequest, Stub, and GivenHTTP.
+	expectPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Errorf("%s: expected panic on invalid regexp", name)
+			}
+		}()
+		fn()
+	}
+	expectPanic("Regexp", func() { _ = spectest.Regexp("[unclosed") })
+	expectPanic("HTTPRequest manual re:", func() { _ = spectest.HTTPRequest[testEnv]("GET", "re:[unclosed") })
+	expectPanic("NoHTTPRequest manual re:", func() { _ = spectest.NoHTTPRequest[testEnv]("GET", "re:[unclosed") })
+	expectPanic("Stub manual re:", func() { spectest.NewHTTPStub().Stub("GET", "re:[unclosed", spectest.HTTPStubResponse{}) })
+	expectPanic("GivenHTTP manual re:", func() {
+		_ = spectest.GivenHTTP[testEnv](nil, "bad", "GET", "re:[unclosed", spectest.HTTPStubResponse{})
+	})
+}
+
+func TestStubEmptyVsNilAndSnapshotIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	// KafkaOut preserves non-nil empty []byte{} distinct from nil tombstone/key.
+	ko := spectest.NewKafkaOut()
+	if err := ko.Produce(ctx, "t", []byte{}, []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ko.Produce(ctx, "t", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	recs := ko.Records()
+	if recs[0].Key == nil || len(recs[0].Key) != 0 || recs[0].Payload == nil || len(recs[0].Payload) != 0 {
+		t.Fatalf("expected non-nil empty key & payload, got key=%#v payload=%#v", recs[0].Key, recs[0].Payload)
+	}
+	if recs[1].Key != nil || recs[1].Payload != nil {
+		t.Fatalf("expected nil key & payload, got key=%#v payload=%#v", recs[1].Key, recs[1].Payload)
+	}
+
+	// WithKey("") matches non-nil empty key []byte{} and rejects nil key.
+	oneEmpty := []spectest.PublishedRecord{{Topic: "t", Key: []byte{}, Payload: []byte(`{"a":1}`)}}
+	if err := spectest.PublishedJSON[testEnv]("t", map[string]any{"a": 1}, spectest.WithKey("")).Fn(ctx, &testEnv{}, spectest.StepResult{Published: &oneEmpty}); err != nil {
+		t.Fatalf("WithKey(\"\") should match non-nil empty key: %v", err)
+	}
+	oneNil := []spectest.PublishedRecord{{Topic: "t", Key: nil, Payload: []byte(`{"a":1}`)}}
+	if err := spectest.PublishedJSON[testEnv]("t", map[string]any{"a": 1}, spectest.WithKey("")).Fn(ctx, &testEnv{}, spectest.StepResult{Published: &oneNil}); err == nil {
+		t.Fatal("WithKey(\"\") should fail on nil key")
+	}
+
+	// Deep-clone snapshot isolation for KafkaOut.Records() and HTTPStub.Requests().
+	ko2 := spectest.NewKafkaOut()
+	_ = ko2.Produce(ctx, "t", []byte("abc"), []byte(`{"x":1}`))
+	snap := ko2.Records()
+	snap[0].Key[0] = 'Z'
+	snap[0].Payload[0] = 'X'
+	fresh := ko2.Records()
+	if string(fresh[0].Key) != "abc" || string(fresh[0].Payload) != `{"x":1}` {
+		t.Fatalf("mutating Records() snapshot corrupted stub: key=%q payload=%q", fresh[0].Key, fresh[0].Payload)
+	}
+
+	stub := spectest.NewHTTPStub()
+	stub.Stub("POST", "/v1/x", spectest.HTTPStubResponse{Status: 200})
+	client := &http.Client{Transport: stub}
+	req, _ := http.NewRequest(http.MethodPost, "http://svc/v1/x", strings.NewReader("hello"))
+	req.Header.Set("X-Test", "orig")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	rsnap := stub.Requests()
+	rsnap[0].Header.Set("X-Test", "mutated")
+	rsnap[0].Body[0] = 'Z'
+	rfresh := stub.Requests()
+	if rfresh[0].Header.Get("X-Test") != "orig" || string(rfresh[0].Body) != "hello" {
+		t.Fatalf("mutating Requests() snapshot corrupted stub: header=%q body=%q", rfresh[0].Header.Get("X-Test"), rfresh[0].Body)
 	}
 }

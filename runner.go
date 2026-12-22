@@ -2,6 +2,7 @@ package spectest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -71,15 +72,15 @@ func RunScenario[Env any](cfg Config[Env], sc Spec[Env]) (failedStep int, result
 	defer cancel()
 
 	env, cleanup, err := cfg.NewEnv(ctx)
-	if err != nil {
-		return 0, nil, []error{fmt.Errorf("NewEnv: %w", err)}
-	}
 	if cleanup != nil {
 		defer func() {
 			if cerr := cleanup(); cerr != nil {
 				failures = append(failures, fmt.Errorf("scenario cleanup: %w", cerr))
 			}
 		}()
+	}
+	if err != nil {
+		return 0, nil, []error{fmt.Errorf("NewEnv: %w", err)}
 	}
 
 	for _, setup := range sc.Setups {
@@ -98,6 +99,9 @@ func RunScenario[Env any](cfg Config[Env], sc Spec[Env]) (failedStep int, result
 				return 0, nil, []error{fmt.Errorf("Given %q: %w", setup.Desc, err)}
 			}
 		}
+		if ctx.Err() != nil {
+			return 0, nil, []error{fmt.Errorf("scenario timed out (%s): %w", timeout, ctx.Err())}
+		}
 	}
 
 	for failedStep = range sc.Steps {
@@ -109,10 +113,19 @@ func RunScenario[Env any](cfg Config[Env], sc Spec[Env]) (failedStep int, result
 		resetObservations(cfg, env)
 		res, execErr := executeStep(ctx, cfg, env, step.Request)
 		if execErr != nil {
-			return failedStep, results, []error{execErr}
+			failures = append(failures, execErr)
+			if ctx.Err() != nil {
+				failures = append(failures, fmt.Errorf("scenario timed out (%s): %w", timeout, ctx.Err()))
+			}
+			return failedStep, results, failures
 		}
 		populateObservations(cfg, env, &res)
 		results = append(results, res)
+
+		if ctx.Err() != nil {
+			failures = append(failures, fmt.Errorf("scenario timed out (%s): %w", timeout, ctx.Err()))
+			break
+		}
 
 		for _, chk := range step.Checks {
 			if chk.Fn == nil {
@@ -232,9 +245,21 @@ func dispatchHTTP[Env any](ctx context.Context, handler http.Handler, req Reques
 }
 
 func formatKafkaPayload(v any) string {
-	raw := EncodeKafkaPayload(v)
-	if raw == nil {
+	switch payload := v.(type) {
+	case nil:
 		return "<tombstone nil>"
+	case []byte:
+		if payload == nil {
+			return "<tombstone nil>"
+		}
+		return string(payload)
+	case string:
+		return payload
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Sprintf("<unmarshalable %T: %v>", v, err)
+		}
+		return string(raw)
 	}
-	return string(raw)
 }
