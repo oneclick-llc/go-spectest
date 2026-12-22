@@ -2,6 +2,7 @@ package spectest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -235,9 +236,13 @@ func HTTPRequest[Env any](method, urlPattern string, opts ...HTTPExpectOption) C
 	}
 	var meta *httpOutCheckMeta
 	if cfg.target != "" && !(cfg.hasCount && cfg.wantCount == 0) {
+		bodyValid := !cfg.hasBody || isMarshalableJSON(cfg.body)
 		meta = &httpOutCheckMeta{
 			Target: cfg.target,
 			Match: func(rec RecordedHTTPRequest) bool {
+				if !bodyValid {
+					return false
+				}
 				return matchCompiledHTTPPattern(method, urlPattern, re, rec.Method, rec.URL, rec.Path) &&
 					verifyOutboundHTTP(rec, cfg) == nil
 			},
@@ -331,6 +336,11 @@ func NoHTTPRequest[Env any](method, urlPattern string) Check[Env] {
 			return nil
 		},
 	}
+}
+
+func isMarshalableJSON(v any) bool {
+	_, err := json.Marshal(v)
+	return err == nil
 }
 
 func matchCompiledHTTPPattern(wantMethod, pattern string, re *regexp.Regexp, gotMethod, gotURL, gotPath string) bool {

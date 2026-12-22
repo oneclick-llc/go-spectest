@@ -48,17 +48,21 @@ func TestQueryCounterConcurrent(t *testing.T) {
 	if got := counter.Count(); got != 1000 {
 		t.Fatalf("Count() = %d, want 1000", got)
 	}
-	// Batch, CopyFrom, and failed Acquire increment; successful Acquire does not double-count.
-	counter.TraceBatchQuery(context.Background(), nil, pgx.TraceBatchQueryData{})
+	// Batch, CopyFrom, failed Acquire, and early SendBatch failure (no TraceBatchQuery) increment without double-counting.
+	bctx1 := counter.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{})
+	counter.TraceBatchQuery(bctx1, nil, pgx.TraceBatchQueryData{})
+	counter.TraceBatchEnd(bctx1, nil, pgx.TraceBatchEndData{Err: errors.New("late batch err")}) // must not double-count
+	bctx2 := counter.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{})
+	counter.TraceBatchEnd(bctx2, nil, pgx.TraceBatchEndData{Err: errors.New("early describe err")}) // must count once
 	counter.TraceCopyFromStart(context.Background(), nil, pgx.TraceCopyFromStartData{})
 	counter.TraceAcquireStart(context.Background(), nil, pgxpool.TraceAcquireStartData{})
 	counter.TraceAcquireEnd(context.Background(), nil, pgxpool.TraceAcquireEndData{Err: nil})
 	counter.TraceAcquireEnd(context.Background(), nil, pgxpool.TraceAcquireEndData{Err: syscall.ECONNREFUSED})
-	if got := counter.Count(); got != 1003 {
-		t.Fatalf("Count() = %d, want 1003", got)
+	if got := counter.Count(); got != 1004 {
+		t.Fatalf("Count() = %d, want 1004", got)
 	}
-	if ptr := counter.CountPtr(); ptr == nil || *ptr != 1003 {
-		t.Fatalf("CountPtr() = %v, want 1003", ptr)
+	if ptr := counter.CountPtr(); ptr == nil || *ptr != 1004 {
+		t.Fatalf("CountPtr() = %v, want 1004", ptr)
 	}
 	counter.Reset()
 	if got := counter.Count(); got != 0 {
@@ -165,8 +169,9 @@ func TestIntegrationSchemaAndFaults(t *testing.T) {
 		t.Fatalf("expected failed acquire to increment QueryCounter, got %d", downCounter.Count())
 	}
 
-	// queryError redirects search_path to pg_catalog
-	errCfg := pgtest.FaultPoolConfig(s.Pool, spectest.FailureNone, true, nil)
+	// queryError redirects search_path to pg_catalog (also verify early SendBatch failure increments QueryCounter)
+	batchCounter := pgtest.NewQueryCounter()
+	errCfg := pgtest.FaultPoolConfig(s.Pool, spectest.FailureNone, true, batchCounter)
 	errPool, err := pgxpool.NewWithConfig(ctx, errCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -174,6 +179,18 @@ func TestIntegrationSchemaAndFaults(t *testing.T) {
 	defer errPool.Close()
 	if _, err := errPool.Exec(ctx, `SELECT count(*) FROM items`); err == nil {
 		t.Fatal("expected query error when search_path is pg_catalog")
+	}
+	batchCounter.Reset()
+	batch := &pgx.Batch{}
+	batch.Queue(`SELECT count(*) FROM items`)
+	br := errPool.SendBatch(ctx, batch)
+	if _, err := br.Exec(); err == nil {
+		_ = br.Close()
+		t.Fatal("expected SendBatch query error when search_path is pg_catalog")
+	}
+	_ = br.Close()
+	if batchCounter.Count() < 1 {
+		t.Fatalf("expected failed SendBatch to increment QueryCounter, got %d", batchCounter.Count())
 	}
 
 	// LockTableTimeout blocks queries until deadline expires

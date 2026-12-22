@@ -199,8 +199,14 @@ func Run[Env any](name string, fn func(context.Context, *Env) error) Request[Env
 func mergeHTTPHeaders(headers []KV) KV {
 	out := KV{}
 	for _, h := range headers {
+		seen := make(map[string]string, len(h))
 		for k, v := range h {
-			out[textproto.CanonicalMIMEHeaderKey(k)] = v
+			canon := textproto.CanonicalMIMEHeaderKey(k)
+			if prev, exists := seen[canon]; exists && prev != v {
+				panic(fmt.Sprintf("spectest: conflicting HTTP header %q values in single KV", canon))
+			}
+			seen[canon] = v
+			out[canon] = v
 		}
 	}
 	return out

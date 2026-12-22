@@ -64,18 +64,31 @@ func (c *QueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.T
 // TraceQueryEnd satisfies pgx.QueryTracer.
 func (*QueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// TraceBatchStart satisfies pgx.BatchTracer.
+type batchSeenKey struct{}
+
+// TraceBatchStart marks a new batch context so early batch failures before any
+// TraceBatchQuery callback are still counted in TraceBatchEnd.
 func (*QueryCounter) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
-	return ctx
+	return context.WithValue(ctx, batchSeenKey{}, &atomic.Bool{})
 }
 
 // TraceBatchQuery increments the counter for each query in a pgx.Batch.
-func (c *QueryCounter) TraceBatchQuery(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchQueryData) {
+func (c *QueryCounter) TraceBatchQuery(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchQueryData) {
+	if seen, ok := ctx.Value(batchSeenKey{}).(*atomic.Bool); ok {
+		seen.Store(true)
+	}
 	c.count.Add(1)
 }
 
-// TraceBatchEnd satisfies pgx.BatchTracer.
-func (*QueryCounter) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+// TraceBatchEnd increments the counter once if a non-empty batch failed early before any TraceBatchQuery fired.
+func (c *QueryCounter) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchEndData) {
+	if data.Err != nil {
+		seen, ok := ctx.Value(batchSeenKey{}).(*atomic.Bool)
+		if !ok || !seen.Load() {
+			c.count.Add(1)
+		}
+	}
+}
 
 // TraceCopyFromStart increments the counter for each CopyFrom operation.
 func (c *QueryCounter) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceCopyFromStartData) context.Context {

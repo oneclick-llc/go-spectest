@@ -135,6 +135,10 @@ func RunScenario[Env any](cfg Config[Env], sc Spec[Env]) (failedStep int, result
 			if err := chk.Fn(ctx, env, res); err != nil {
 				failures = append(failures, err)
 			}
+			if ctx.Err() != nil {
+				failures = append(failures, fmt.Errorf("scenario timed out (%s): %w", timeout, ctx.Err()))
+				break
+			}
 		}
 		if len(failures) != 0 {
 			break

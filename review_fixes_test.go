@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,6 +191,7 @@ func TestExportEdgeCases(t *testing.T) {
 func TestReadRequirementsTyposAndProse(t *testing.T) {
 	// Normal prose with UTF-8 and ISO-8601 must not trigger false positives.
 	valid := `
+## UTF-8 support
 ## ORD-1. Orders
 UTF-8 is supported everywhere.
 ISO-8601 timestamps are UTC.
@@ -201,9 +203,10 @@ ORD-1.1. Creates an order.
 	}
 
 	for name, bad := range map[string]string{
-		"nested missing dot":   "## ORD-1. Orders\nORD-1.2 Missing dot\n",
-		"known prefix no dot":  "## ORD-1. Orders\nORD-2 Missing dot\n",
-		"heading missing dot":  "## ORD-1 Orders\nORD-1.1. Rule\n",
+		"nested missing dot":        "## ORD-1. Orders\nORD-1.2 Missing dot\n",
+		"known prefix no dot":       "## ORD-1. Orders\nORD-2 Missing dot\n",
+		"known prefix before valid": "ORD-1 Missing dot\nORD-2. Valid rule.\n",
+		"heading missing dot":       "## ORD-1 Orders\nORD-1.1. Rule\n",
 	} {
 		if _, err := spectest.ReadRequirements(strings.NewReader(bad)); err == nil || !strings.Contains(err.Error(), "missing a trailing period") {
 			t.Errorf("%s: expected missing period error, got %v", name, err)
@@ -313,4 +316,68 @@ INF-1.3. Step 3 not run.
 	if !strings.Contains(out.String(), "<unmarshalable") {
 		t.Fatalf("expected safe <unmarshalable ...> message in stdout:\n%s", out.String())
 	}
+}
+
+func TestRound2Fixes(t *testing.T) {
+	// 1. Deadline expiring inside ExpectFunc fails the scenario instead of passing.
+	var s spectest.Specs[demoEnv]
+	s.Add("check times out", func(b *spectest.B[demoEnv]) {
+		b.When(spectest.Run[demoEnv]("fast", func(context.Context, *demoEnv) error { return nil })).
+			Then("runs check").Covers("A-1").
+			ExpectFunc("slow check", func(ctx context.Context, _ *demoEnv, _ spectest.StepResult) error {
+				<-ctx.Done()
+				return nil
+			})
+	})
+	cfg := spectest.Config[demoEnv]{
+		StepTimeout: 25 * time.Millisecond,
+		NewEnv:      func(context.Context) (*demoEnv, func() error, error) { return &demoEnv{}, nil, nil },
+	}
+	_, _, failures := spectest.RunScenario(cfg, s[0])
+	if len(failures) == 0 || !strings.Contains(failures[0].Error(), "scenario timed out") {
+		t.Fatalf("expected scenario timeout failure after slow check, got %v", failures)
+	}
+
+	// 2. Unmarshalable WithBodyPartial + WithTarget must not re-panic during BuildUseCasesExport.
+	var badBody spectest.Specs[demoEnv]
+	badBody.Add("unmarshalable expected http body", func(b *spectest.B[demoEnv]) {
+		b.When(spectest.Run[demoEnv]("call", func(_ context.Context, env *demoEnv) error {
+			req, _ := http.NewRequest(http.MethodPost, "https://svc.internal/v1/x", strings.NewReader(`{"ok":true}`))
+			_, err := (&http.Client{Transport: env.httpStub}).Do(req)
+			return err
+		})).Then("checks body").Covers("A-1").Expect(
+			spectest.HTTPRequest[demoEnv]("POST", "/v1/x",
+				spectest.WithTarget("svc"),
+				spectest.WithBodyPartial(make(chan int)),
+			),
+		)
+	})
+	cfg2 := spectest.Config[demoEnv]{
+		NewEnv: func(context.Context) (*demoEnv, func() error, error) {
+			stub := spectest.NewHTTPStub()
+			stub.Stub("POST", "/v1/x", spectest.HTTPStubResponse{Status: 200})
+			return &demoEnv{httpStub: stub}, nil, nil
+		},
+		HTTPStubOf: func(e *demoEnv) *spectest.HTTPStub { return e.httpStub },
+	}
+	failedStep, results, fails := spectest.RunScenario(cfg2, badBody[0])
+	if len(fails) == 0 {
+		t.Fatal("expected panic failure during RunScenario for unmarshalable WithBodyPartial")
+	}
+	exported := spectest.BuildUseCasesExport([]spectest.ScenarioOutcome[demoEnv]{{
+		Feature: "F", Scenario: badBody[0], Results: results, Failures: fails, FailedStep: failedStep,
+	}}, false)
+	if len(exported) != 1 {
+		t.Fatalf("expected clean export without panic, got %d entries", len(exported))
+	}
+
+	// 3. Conflicting header casing inside one KV panics deterministically.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic on conflicting header casing inside single KV")
+			}
+		}()
+		_ = spectest.Get[demoEnv]("/", spectest.KV{"Authorization": "a", "authorization": "b"})
+	}()
 }

@@ -27,7 +27,13 @@ var (
 // for nested clauses, and are omitted from the returned slice so they do not require
 // direct coverage.
 func ReadRequirements(r io.Reader) ([]Requirement, error) {
+	type typoCandidate struct {
+		line   int
+		id     string
+		prefix string
+	}
 	var requirements []Requirement
+	var candidates []typoCandidate
 	seen := map[RequirementID]int{}
 	seenPrefixes := map[string]bool{}
 	scanner := bufio.NewScanner(r)
@@ -40,8 +46,8 @@ func ReadRequirements(r io.Reader) ([]Requirement, error) {
 			if m := nestedMissingDot.FindStringSubmatch(text); m != nil {
 				return nil, fmt.Errorf("line %d: requirement %s is missing a trailing period", line, m[1])
 			}
-			if m := topMissingDot.FindStringSubmatch(text); m != nil && (heading || seenPrefixes[m[2]]) {
-				return nil, fmt.Errorf("line %d: requirement %s is missing a trailing period", line, m[1])
+			if m := topMissingDot.FindStringSubmatch(text); m != nil {
+				candidates = append(candidates, typoCandidate{line: line, id: m[1], prefix: m[2]})
 			}
 			continue
 		}
@@ -66,6 +72,11 @@ func ReadRequirements(r io.Reader) ([]Requirement, error) {
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
+	}
+	for _, cand := range candidates {
+		if seenPrefixes[cand.prefix] {
+			return nil, fmt.Errorf("line %d: requirement %s is missing a trailing period", cand.line, cand.id)
+		}
 	}
 	if len(requirements) == 0 {
 		return nil, fmt.Errorf("no numbered requirements found")
