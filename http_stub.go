@@ -69,6 +69,9 @@ func (h *HTTPStub) Stub(method, urlPattern string, resp HTTPStubResponse) {
 
 // RoundTrip implements http.RoundTripper.
 func (h *HTTPStub) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
 	var bodyBytes []byte
 	if req.Body != nil {
 		var err error
@@ -204,10 +207,21 @@ func GivenHTTP[Env any](stubOf func(*Env) *HTTPStub, desc, method, urlPattern st
 	}
 	if !resp.Timeout && resp.Err == nil {
 		if resp.Body != nil {
-			switch resp.Body.(type) {
-			case string, []byte:
+			var shapeInput any
+			switch b := resp.Body.(type) {
+			case string:
+				if parsed, ok := decodeExportJSONBytes([]byte(b)); ok {
+					shapeInput = parsed
+				}
+			case []byte:
+				if parsed, ok := decodeExportJSONBytes(b); ok {
+					shapeInput = parsed
+				}
 			default:
-				if shape := ComputeShape(resp.Body); len(shape) > 0 {
+				shapeInput = resp.Body
+			}
+			if shapeInput != nil {
+				if shape := ComputeShape(shapeInput); len(shape) > 0 {
 					exp.Shapes = []map[string]string{shape}
 				}
 			}

@@ -319,14 +319,22 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 			spectest.KafkaMsg(`{"authorization":"kafka-json-secret","secret_obj":{"a":"nested-secret","b":8675309}}`),
 			spectest.KafkaMsg(`{"token":"truncated-kafka-secret`),
 			spectest.KafkaMsg(`{"id":12`),
+			spectest.KafkaMsg(`not-json-RAW-OPAQUE-SECRET`),
+			spectest.KafkaMsg([]byte(`not-json-BYTES-OPAQUE-SECRET`)),
 			spectest.KafkaMsg(nestedSecret{PrivateKey: "struct-priv-secret", PublicID: 9007199254740993}),
 		)).Then("consumes").Covers("A-1").Expect(spectest.Success[testEnv]())
 	})
 
-	pubs := []spectest.PublishedRecord{{
-		Topic:   "out",
-		Payload: []byte(`{"event":"sent","client_secret":"pub-secret","count":3}`),
-	}}
+	pubs := []spectest.PublishedRecord{
+		{
+			Topic:   "out",
+			Payload: []byte(`{"event":"sent","client_secret":"pub-secret","count":3}`),
+		},
+		{
+			Topic:   "out",
+			Payload: []byte(`not-json-PUBLISHED-OPAQUE-SECRET`),
+		},
+	}
 	outReqs := []spectest.RecordedHTTPRequest{
 		{
 			Method: "POST",
@@ -384,6 +392,7 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 		"form-pw-secret", "form-priv-secret", "raw-form-no-ct", "broken-req-secret",
 		"kafka-array-secret", "kafka-token-secret", "kafka-json-secret",
 		"nested-secret", "8675309", "truncated-kafka-secret", "struct-priv-secret",
+		"RAW-OPAQUE-SECRET", "BYTES-OPAQUE-SECRET", "PUBLISHED-OPAQUE-SECRET",
 		"pub-secret", "out-http-token", "out-form-secret",
 		"url-pass-secret", "empty-path-secret",
 		"resp-token-secret", "777",
@@ -406,7 +415,6 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 		`"body": "password=…&private_key=…&id=42"`,
 		`"body": "token=…&id=7"`,
 		`"data": "token=…&user=u1"`,
-		`"{\"id\":12"`,
 	} {
 		if !strings.Contains(rawStr, want) {
 			t.Errorf("exported use_cases.json missing expected %s:\n%s", want, rawStr)
@@ -446,5 +454,97 @@ func TestExportRedactsSensitiveHeadersBodiesAndKafkaPayloads(t *testing.T) {
 	}
 	if got := kafkaStep.Shapes[1]["secret_obj.b"]; got != "number" {
 		t.Errorf("when Kafka shape[secret_obj.b] = %q, want number", got)
+	}
+	kafkaData, ok := kafkaStep.Data.([]any)
+	if !ok || len(kafkaData) != 7 {
+		t.Fatalf("expected 7 Kafka payloads, got %#v", kafkaStep.Data)
+	}
+	for _, idx := range []int{2, 3, 4, 5} {
+		if kafkaData[idx] != nil {
+			t.Errorf("opaque non-JSON Kafka payload[%d] = %#v, want nil", idx, kafkaData[idx])
+		}
+		if len(kafkaStep.Shapes[idx]) != 0 {
+			t.Errorf("opaque non-JSON Kafka shape[%d] = %#v, want empty", idx, kafkaStep.Shapes[idx])
+		}
+	}
+	if len(steps) < 5 || steps[4].Kafka != "out" {
+		t.Fatalf("expected second published Kafka step at index 4, got %+v", steps)
+	}
+	pubData, ok := steps[4].Data.([]any)
+	if !ok || len(pubData) != 1 || pubData[0] != nil || len(steps[4].Shapes) != 1 || len(steps[4].Shapes[0]) != 0 {
+		t.Fatalf("opaque published Kafka step = data:%#v shapes:%#v, want [nil] and [{}]", steps[4].Data, steps[4].Shapes)
+	}
+}
+
+func TestExportNormalizesBracketedArrayQueryParams(t *testing.T) {
+	var specs spectest.Specs[testEnv]
+	specs.Add("bracketed query params", func(b *spectest.B[testEnv]) {
+		b.When(spectest.Get[testEnv]("/v1/items?id[]=a&tokens[]=secret1&mix=one&mix[]=two&[]=bare")).
+			Then("ok").Covers("A-1").Expect(spectest.Status[testEnv](200))
+	})
+
+	outReqs := []spectest.RecordedHTTPRequest{
+		{
+			Method: "GET",
+			URL:    "http://svc/v1/devices?profile_ids[]=p1&device_ids[]=d1&device_ids[]=d2&tokens[]=secret2&application=mobile",
+			Path:   "/v1/devices",
+			To:     "account-svc",
+		},
+	}
+	outcomes := []spectest.ScenarioOutcome[testEnv]{{
+		Feature:  "Bracketed",
+		Scenario: specs[0],
+		Results: []spectest.StepResult{{
+			StatusCode:   200,
+			HTTPRequests: &outReqs,
+		}},
+	}}
+
+	exported := spectest.BuildUseCasesExport(outcomes, false)
+	raw, err := json.Marshal(exported)
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	if strings.Contains(string(raw), "secret1") || strings.Contains(string(raw), "secret2") {
+		t.Fatalf("bracketed token leaked in export:\n%s", string(raw))
+	}
+
+	whenStep := exported[0].Steps[0]
+	if len(whenStep.Shapes) != 1 {
+		t.Fatalf("expected 1 inbound shape, got %+v", whenStep.Shapes)
+	}
+	inShape := whenStep.Shapes[0]
+	if inShape["id"] != "array" || inShape["tokens"] != "array" || inShape["mix"] != "array" || inShape["[]"] != "string" {
+		t.Fatalf("unexpected inbound shapes: %+v", inShape)
+	}
+	if _, hasBrackets := inShape["id[]"]; hasBrackets {
+		t.Fatalf("expected id[] normalized to id, got %+v", inShape)
+	}
+	inData := whenStep.Data.(map[string]any)["params"].(map[string]any)
+	if got, ok := inData["mix"].([]string); !ok || len(got) != 2 || got[0] != "one" || got[1] != "two" {
+		t.Fatalf("mixed scalar+array param = %#v, want [one two]", inData["mix"])
+	}
+	if got, ok := inData["tokens"].([]string); !ok || len(got) != 1 || got[0] != "…" {
+		t.Fatalf("bracketed sensitive param = %#v, want […]", inData["tokens"])
+	}
+
+	outStep := exported[0].Steps[2]
+	if len(outStep.Shapes) != 1 {
+		t.Fatalf("expected 1 outbound shape, got %+v", outStep.Shapes)
+	}
+	outShape := outStep.Shapes[0]
+	wantOut := map[string]string{
+		"profile_ids": "array",
+		"device_ids":  "array",
+		"tokens":      "array",
+		"application": "string",
+	}
+	for k, want := range wantOut {
+		if outShape[k] != want {
+			t.Errorf("outbound shape[%q] = %q, want %q (all=%+v)", k, outShape[k], want, outShape)
+		}
+	}
+	if _, hasBrackets := outShape["profile_ids[]"]; hasBrackets {
+		t.Fatalf("expected profile_ids[] normalized to profile_ids, got %+v", outShape)
 	}
 }

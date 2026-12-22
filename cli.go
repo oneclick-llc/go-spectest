@@ -215,6 +215,15 @@ func printScenarioFailure[Env any](out io.Writer, p palette, oc ScenarioOutcome[
 }
 
 func printMismatch(out io.Writer, p palette, err error) {
+	if err == nil {
+		return
+	}
+	if group, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range group.Unwrap() {
+			printMismatch(out, p, cause)
+		}
+		return
+	}
 	marker := detailIndent + p.red("✗")
 	var mismatch Mismatch
 	if errors.As(err, &mismatch) {

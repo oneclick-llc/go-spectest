@@ -381,3 +381,113 @@ func TestRound2Fixes(t *testing.T) {
 		_ = spectest.Get[demoEnv]("/", spectest.KV{"Authorization": "a", "authorization": "b"})
 	}()
 }
+
+func TestV016HTTPStubContextRawJSONShapeQueryCheckAndJoinedMismatch(t *testing.T) {
+	// 1. GivenHTTP computes shapes for valid raw JSON string and []byte bodies, ignores plain text.
+	strSetup := spectest.GivenHTTP(
+		func(e *demoEnv) *spectest.HTTPStub { return e.httpStub },
+		"raw json string", "GET", "/v1/items",
+		spectest.HTTPStubResponse{Status: 200, Body: `{"status":"ok","data":[]}`, To: "svc"},
+	)
+	if strSetup.Export == nil || len(strSetup.Export.Shapes) != 1 || strSetup.Export.Shapes[0]["data"] != "array" {
+		t.Fatalf("expected shape from JSON string Body, got %+v", strSetup.Export)
+	}
+	bytesSetup := spectest.GivenHTTP(
+		func(e *demoEnv) *spectest.HTTPStub { return e.httpStub },
+		"raw json bytes", "GET", "/v1/items",
+		spectest.HTTPStubResponse{Status: 200, Body: []byte(`{"count":2}`), To: "svc"},
+	)
+	if bytesSetup.Export == nil || len(bytesSetup.Export.Shapes) != 1 || bytesSetup.Export.Shapes[0]["count"] != "number" {
+		t.Fatalf("expected shape from JSON []byte Body, got %+v", bytesSetup.Export)
+	}
+	plainSetup := spectest.GivenHTTP(
+		func(e *demoEnv) *spectest.HTTPStub { return e.httpStub },
+		"plain text", "GET", "/v1/items",
+		spectest.HTTPStubResponse{Status: 200, Body: "plain-text", To: "svc"},
+	)
+	if plainSetup.Export == nil || len(plainSetup.Export.Shapes) != 0 {
+		t.Fatalf("expected no shape from plain text Body, got %+v", plainSetup.Export)
+	}
+
+	// 2. HTTPStub.RoundTrip returns ctx.Err() on canceled request without consuming queued stub.
+	stub := spectest.NewHTTPStub()
+	stub.Stub("GET", "/v1/items", spectest.HTTPStubResponse{Status: 200, Body: "first"})
+	stub.Stub("GET", "/v1/items", spectest.HTTPStubResponse{Status: 500, Body: "second"})
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req, _ := http.NewRequestWithContext(canceledCtx, http.MethodGet, "http://svc/v1/items", nil)
+	if _, err := (&http.Client{Transport: stub}).Do(req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if len(stub.Requests()) != 0 {
+		t.Fatalf("canceled request should not be recorded or consume stub, got %d requests", len(stub.Requests()))
+	}
+	liveReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://svc/v1/items", nil)
+	resp, err := (&http.Client{Transport: stub}).Do(liveReq)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("expected first stub (200) after canceled call, got resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// 3. WithQuery and WithNoQuery verify exact query values on outbound HTTP requests.
+	var qSpecs spectest.Specs[demoEnv]
+	qSpecs.Add("query match", func(b *spectest.B[demoEnv]) {
+		b.When(spectest.Run[demoEnv]("call", func(_ context.Context, env *demoEnv) error {
+			req, _ := http.NewRequest(http.MethodGet, "http://svc/v1/devices?profile_ids[]=p1&profile_ids[]=p2", nil)
+			r, err := (&http.Client{Transport: env.httpStub}).Do(req)
+			if err != nil {
+				return err
+			}
+			_ = r.Body.Close()
+			return nil
+		})).Then("checks query").Covers("A-1").Expect(
+			spectest.HTTPRequest[demoEnv]("GET", "/v1/devices",
+				spectest.WithQuery("profile_ids[]", "p1", "p2"),
+				spectest.WithNoQuery("application"),
+				spectest.WithTarget("account-svc"),
+				spectest.WithCount(1),
+			),
+		)
+	})
+	qCfg := spectest.Config[demoEnv]{
+		NewEnv: func(context.Context) (*demoEnv, func() error, error) {
+			st := spectest.NewHTTPStub()
+			st.Stub("GET", "/v1/devices", spectest.HTTPStubResponse{Status: 200})
+			return &demoEnv{httpStub: st}, nil, nil
+		},
+		HTTPStubOf: func(e *demoEnv) *spectest.HTTPStub { return e.httpStub },
+	}
+	if _, _, fails := spectest.RunScenario(qCfg, qSpecs[0]); len(fails) != 0 {
+		t.Fatalf("expected WithQuery/WithNoQuery to pass, got %v", fails)
+	}
+
+	// 4. printMismatch prints every error inside errors.Join.
+	dir := t.TempDir()
+	behaviorFile := filepath.Join(dir, "behavior.md")
+	if err := os.WriteFile(behaviorFile, []byte("A-1. Rule.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var joinSpecs spectest.Specs[demoEnv]
+	joinSpecs.Add("joined errors", func(b *spectest.B[demoEnv]) {
+		b.When(spectest.Run[demoEnv]("noop", func(context.Context, *demoEnv) error { return nil })).
+			Then("fails with two joined mismatches").Covers("A-1").
+			ExpectFunc("joined", func(context.Context, *demoEnv, spectest.StepResult) error {
+				return errors.Join(
+					spectest.Difference("first-field", "a", "b"),
+					spectest.Difference("second-field", 1, 2),
+				)
+			})
+	})
+	var out, errBuf bytes.Buffer
+	code := spectest.RunMain(spectest.Config[demoEnv]{
+		BehaviorPath: behaviorFile,
+		Features:     []spectest.Feature[demoEnv]{{Name: "Join", Specs: joinSpecs}},
+		NewEnv:       func(context.Context) (*demoEnv, func() error, error) { return &demoEnv{}, nil, nil },
+	}, []string{"-no-color"}, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	if !strings.Contains(out.String(), "first-field") || !strings.Contains(out.String(), "second-field") {
+		t.Fatalf("expected both joined mismatches in output:\n%s", out.String())
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -124,13 +125,19 @@ func buildPublishedSteps(res StepResult) []ExportedStep {
 	}
 	out := make([]ExportedStep, 0, len(*res.Published))
 	for _, rec := range *res.Published {
-		payload := decodeExportPayload(rec.Payload)
+		payload, ok := decodeExportJSONBytes(rec.Payload)
+		var data any
+		shape := map[string]string{}
+		if ok {
+			data = SanitizeValue(payload)
+			shape = ComputeShape(payload)
+		}
 		out = append(out, ExportedStep{
 			Kind:   "then",
 			Text:   fmt.Sprintf("Kafka `%s`", rec.Topic),
 			Kafka:  rec.Topic,
-			Data:   []any{SanitizeValue(payload)},
-			Shapes: []map[string]string{ComputeShape(payload)},
+			Data:   []any{data},
+			Shapes: []map[string]string{shape},
 		})
 	}
 	return out
@@ -276,12 +283,22 @@ func buildWhenKafkaStep[Env any](req Request[Env]) ExportedStep {
 	shapes := make([]map[string]string, 0, len(req.Messages))
 
 	for _, msg := range req.Messages {
-		payload := msg.Payload
-		switch raw := payload.(type) {
+		var payload any
+		hasExportData := true
+		switch raw := msg.Payload.(type) {
+		case nil:
+			payload = nil
 		case string:
-			payload = decodeExportString(raw)
+			payload, hasExportData = decodeExportJSONBytes([]byte(raw))
 		case []byte:
-			payload = decodeExportPayload(raw)
+			payload, hasExportData = decodeExportJSONBytes(raw)
+		default:
+			payload = raw
+		}
+		if !hasExportData {
+			shapes = append(shapes, map[string]string{})
+			payloads = append(payloads, nil)
+			continue
 		}
 		shapes = append(shapes, ComputeShape(payload))
 		payloads = append(payloads, SanitizeValue(payload))
@@ -330,26 +347,60 @@ func decodeExportString(raw string) any {
 	return raw
 }
 
+func decodeExportJSONBytes(raw []byte) (any, bool) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, false
+	}
+	if !json.Valid(raw) {
+		return nil, false
+	}
+	val, err := decodeJSONNumber(raw)
+	if err != nil {
+		return nil, false
+	}
+	return val, true
+}
+
 func queryParamsMap(values url.Values) map[string]any {
 	params := make(map[string]any, len(values))
-	for k, vals := range values {
-		sensitive := isSensitiveQueryKey(k)
-		if len(vals) == 1 {
-			if sensitive {
-				params[k] = redactedExportMarker
-			} else {
-				params[k] = vals[0]
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		vals := values[k]
+		baseKey, isArrayParam := strings.CutSuffix(k, "[]")
+		if isArrayParam && baseKey == "" {
+			isArrayParam = false
+		}
+		outKey := k
+		if isArrayParam {
+			outKey = baseKey
+		}
+		sensitive := isSensitiveQueryKey(outKey) || isSensitiveQueryKey(k)
+		var outVals []string
+		if sensitive {
+			outVals = make([]string, len(vals))
+			for i := range outVals {
+				outVals[i] = redactedExportMarker
+			}
+		} else {
+			outVals = slices.Clone(vals)
+		}
+		if existing, exists := params[outKey]; exists {
+			switch prev := existing.(type) {
+			case []string:
+				params[outKey] = append(prev, outVals...)
+			case string:
+				params[outKey] = append([]string{prev}, outVals...)
 			}
 			continue
 		}
-		if sensitive {
-			redacted := make([]string, len(vals))
-			for i := range redacted {
-				redacted[i] = redactedExportMarker
-			}
-			params[k] = redacted
-		} else {
-			params[k] = vals
+		if isArrayParam || len(outVals) > 1 {
+			params[outKey] = outVals
+		} else if len(outVals) == 1 {
+			params[outKey] = outVals[0]
 		}
 	}
 	return params

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -144,11 +145,18 @@ func PublishedCount[Env any](topic string, want int) Check[Env] {
 	}
 }
 
+type queryExpect struct {
+	key    string
+	values []string
+}
+
 type httpExpectConfig struct {
 	hasBody   bool
 	exactBody bool
 	body      any
 	headers   KV
+	queries   []queryExpect
+	noQueries []string
 	target    string
 	hasCount  bool
 	wantCount int
@@ -182,6 +190,20 @@ func WithHeader(name, value string) HTTPExpectOption {
 			c.headers = KV{}
 		}
 		c.headers[name] = value
+	}
+}
+
+// WithQuery requires the outbound HTTP request query parameter key to be present with exact values in order.
+func WithQuery(key string, values ...string) HTTPExpectOption {
+	return func(c *httpExpectConfig) {
+		c.queries = append(c.queries, queryExpect{key: key, values: slices.Clone(values)})
+	}
+}
+
+// WithNoQuery requires the outbound HTTP request query parameter key to be absent.
+func WithNoQuery(key string) HTTPExpectOption {
+	return func(c *httpExpectConfig) {
+		c.noQueries = append(c.noQueries, key)
 	}
 }
 
@@ -303,6 +325,26 @@ func verifyOutboundHTTP(rec RecordedHTTPRequest, cfg httpExpectConfig) error {
 		}
 		if got := rec.Header.Get(name); got != want {
 			return Difference("outbound HTTP header "+name, want, got)
+		}
+	}
+	if len(cfg.queries) > 0 || len(cfg.noQueries) > 0 {
+		u, err := url.Parse(rec.URL)
+		if err != nil {
+			return fmt.Errorf("parse outbound HTTP URL %q: %w", rec.URL, err)
+		}
+		q := u.Query()
+		for _, qe := range cfg.queries {
+			if !q.Has(qe.key) {
+				return Difference("outbound HTTP query "+qe.key, qe.values, "<unset>")
+			}
+			if !slices.Equal(q[qe.key], qe.values) {
+				return Difference("outbound HTTP query "+qe.key, qe.values, q[qe.key])
+			}
+		}
+		for _, key := range cfg.noQueries {
+			if q.Has(key) {
+				return Difference("outbound HTTP query "+key, "<absent>", q[key])
+			}
 		}
 	}
 	if cfg.hasBody {
