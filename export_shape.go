@@ -330,7 +330,7 @@ func sanitizeExportURL(raw string) string {
 	}
 	if hasFrag {
 		b.WriteByte('#')
-		b.WriteString(frag)
+		b.WriteString(sanitizeRawText(frag))
 	}
 	return b.String()
 }

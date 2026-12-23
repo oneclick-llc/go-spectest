@@ -582,6 +582,32 @@ func TestV017HTTPStubBodyCloseMalformedQueryAndWrappedMultiErrors(t *testing.T) 
 		t.Fatal("expected WithNoQuery to fail on malformed query ?application=%ZZ")
 	}
 
+	// 3b. WithCount(0) and WithCount(1) must fail immediately on malformed query instead of treating parse errors as non-matching.
+	var count0Specs spectest.Specs[demoEnv]
+	count0Specs.Add("malformed query with count 0", func(b *spectest.B[demoEnv]) {
+		b.When(spectest.Run[demoEnv]("call", func(_ context.Context, env *demoEnv) error {
+			req, _ := http.NewRequest(http.MethodGet, "http://svc/v1/devices?a=1&b=%ZZ&token=hidden-secret", nil)
+			r, err := (&http.Client{Transport: env.httpStub}).Do(req)
+			if err != nil {
+				return err
+			}
+			_ = r.Body.Close()
+			return nil
+		})).Then("must reject malformed query even under WithCount(0)").Covers("A-1").Expect(
+			spectest.HTTPRequest[demoEnv]("GET", "/v1/devices",
+				spectest.WithQuery("a", "1"),
+				spectest.WithCount(0),
+			),
+		)
+	})
+	_, _, count0Fails := spectest.RunScenario(badQCfg, count0Specs[0])
+	if len(count0Fails) == 0 {
+		t.Fatal("expected WithCount(0) to fail on malformed outbound query ?a=1&b=%ZZ")
+	}
+	if strings.Contains(count0Fails[0].Error(), "hidden-secret") {
+		t.Fatalf("parse error leaked secret query value: %v", count0Fails[0])
+	}
+
 	// 4. printMismatch preserves wrapper context and all causes for wrapped errors.Join and multi-%w fmt.Errorf.
 	dir := t.TempDir()
 	behaviorFile := filepath.Join(dir, "behavior.md")

@@ -3,6 +3,7 @@ package spectest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -294,6 +295,10 @@ func HTTPRequest[Env any](method, urlPattern string, opts ...HTTPExpectOption) C
 			var firstErr error
 			for _, rec := range candidates {
 				if err := verifyOutboundHTTP(rec, cfg); err != nil {
+					var parseErr outboundParseError
+					if errors.As(err, &parseErr) {
+						return err
+					}
 					if firstErr == nil {
 						firstErr = err
 					}
@@ -318,6 +323,12 @@ func HTTPRequest[Env any](method, urlPattern string, opts ...HTTPExpectOption) C
 	}
 }
 
+type outboundParseError struct {
+	msg string
+}
+
+func (e outboundParseError) Error() string { return e.msg }
+
 func verifyOutboundHTTP(rec RecordedHTTPRequest, cfg httpExpectConfig) error {
 	for name, want := range cfg.headers {
 		if len(rec.Header.Values(name)) == 0 {
@@ -330,11 +341,16 @@ func verifyOutboundHTTP(rec RecordedHTTPRequest, cfg httpExpectConfig) error {
 	if len(cfg.queries) > 0 || len(cfg.noQueries) > 0 {
 		u, err := url.Parse(rec.URL)
 		if err != nil {
-			return fmt.Errorf("parse outbound HTTP URL %q: %w", sanitizeExportURL(rec.URL), err)
+			reason := sanitizeRawText(err.Error())
+			var ue *url.Error
+			if errors.As(err, &ue) && ue.Err != nil {
+				reason = sanitizeRawText(ue.Err.Error())
+			}
+			return outboundParseError{msg: fmt.Sprintf("parse outbound HTTP URL %q: %s", sanitizeExportURL(rec.URL), reason)}
 		}
 		q, err := url.ParseQuery(u.RawQuery)
 		if err != nil {
-			return fmt.Errorf("parse outbound HTTP query %q: %w", sanitizeRawQuery(u.RawQuery), err)
+			return outboundParseError{msg: fmt.Sprintf("parse outbound HTTP query %q: %s", sanitizeRawQuery(u.RawQuery), sanitizeRawText(err.Error()))}
 		}
 		for _, qe := range cfg.queries {
 			if !q.Has(qe.key) {

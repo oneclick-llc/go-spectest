@@ -600,4 +600,24 @@ func TestExportRedactsEmptyPathURLAndEventDiscriminator(t *testing.T) {
 	if got := normalShape["event"]; got != "string=item.created" {
 		t.Fatalf("normal discriminator shape = %q, want string=item.created", got)
 	}
+
+	// Non-sensitive query param values containing embedded secrets and URL fragments are redacted.
+	var fragSpecs spectest.Specs[testEnv]
+	fragSpecs.Add("nested query value and fragment", func(b *spectest.B[testEnv]) {
+		b.When(spectest.Get[testEnv]("/v1/cb?event=token%3Dparam-secret&redirect=https%3A%2F%2Fx.test%3Fapi_key%3Dredir-secret#access_token=frag-secret")).
+			Then("ok").Covers("A-1").Expect(spectest.Status[testEnv](200))
+	})
+	fragExport := spectest.BuildUseCasesExport([]spectest.ScenarioOutcome[testEnv]{{
+		Feature: "Redaction", Scenario: fragSpecs[0],
+		Results: []spectest.StepResult{{StatusCode: 200}},
+	}}, false)
+	fragRaw, err := json.Marshal(fragExport)
+	if err != nil {
+		t.Fatalf("Marshal fragExport failed: %v", err)
+	}
+	for _, secret := range []string{"param-secret", "redir-secret", "frag-secret"} {
+		if strings.Contains(string(fragRaw), secret) {
+			t.Fatalf("exported JSON leaked %q:\n%s", secret, string(fragRaw))
+		}
+	}
 }

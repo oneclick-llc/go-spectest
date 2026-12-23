@@ -386,7 +386,10 @@ func queryParamsMap(values url.Values) map[string]any {
 				outVals[i] = redactedExportMarker
 			}
 		} else {
-			outVals = slices.Clone(vals)
+			outVals = make([]string, len(vals))
+			for i, v := range vals {
+				outVals[i] = sanitizeRawText(v)
+			}
 		}
 		if existing, exists := params[outKey]; exists {
 			switch prev := existing.(type) {

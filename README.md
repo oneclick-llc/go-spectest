@@ -95,14 +95,21 @@ go run ./cmd/specs -no-color                         # disable ANSI colors (also
 
 Exit codes: `0` pass, `1` assertion or strict-coverage failure, `2` flag, contract, or setup error.
 
+> Note: include `spectest.Success[Env]()` or `spectest.Error[Env]()` on `KafkaBatch` and `Run` steps so returned handler errors are explicitly asserted. Outbound `HTTPRequest` checks support `WithQuery`, `WithNoQuery`, `WithHeader`, `WithBodyPartial`/`WithBodyExact`, `WithTarget`, and `WithCount`.
+
 ## PostgreSQL Testing (`pgtest`)
 
 ```go
 schema, err := pgtest.Open(ctx, "specs", func(ctx context.Context, dsn, schema string) error {
 	return migrateUp(ctx, dsn, pgtest.SchemaLockID(schema))
 })
+if err != nil {
+	return err
+}
 defer schema.Close()
 ```
+
+In `go test` suites, use `pgtest.ForTest(t, "prefix", migrateFn, pgtest.WithMaxConns(8))` to open a schema scoped to `t.Cleanup`.
 
 Set `TEST_DATABASE_URL` (for example `postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable`) to run `pgtest` integration tests.
 
