@@ -18,6 +18,11 @@ type Config[Env any] struct {
 	BehaviorPath string
 	Features     []Feature[Env]
 
+	// Replaces lists legacy service names superseded by this service in
+	// cross-service contract stitching. When non-empty, -export-use-cases also
+	// writes a companion metadata file (use_cases_meta.json next to use_cases.json).
+	Replaces []string
+
 	// StepTimeout bounds each scenario execution (default 15s).
 	StepTimeout time.Duration
 

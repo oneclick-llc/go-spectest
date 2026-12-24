@@ -95,7 +95,7 @@ go run ./cmd/specs -no-color                         # disable ANSI colors (also
 
 Exit codes: `0` pass, `1` assertion or strict-coverage failure, `2` flag, contract, or setup error.
 
-> Note: include `spectest.Success[Env]()` or `spectest.Error[Env]()` on `KafkaBatch` and `Run` steps so returned handler errors are explicitly asserted. Outbound `HTTPRequest` checks support `WithQuery`, `WithNoQuery`, `WithHeader`, `WithBodyPartial`/`WithBodyExact`, `WithTarget`, and `WithCount`.
+> Note: include `spectest.Success[Env]()` or `spectest.Error[Env]()` on `KafkaBatch` and `Run` steps so returned handler errors are explicitly asserted. Outbound `HTTPRequest` checks support `WithQuery`, `WithNoQuery`, `WithHeader`, `WithBodyPartial`/`WithBodyExact`, `WithTarget`, and `WithCount`. Set `Config.Replaces` to superseded legacy service names when exporting `docs/use_cases.json` to emit a companion `docs/use_cases_meta.json` (`{"replaces":[...]}`) for cross-service contract stitchers.
 
 ## PostgreSQL Testing (`pgtest`)
 

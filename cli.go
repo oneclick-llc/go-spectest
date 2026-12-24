@@ -160,6 +160,10 @@ func RunMain[Env any](cfg Config[Env], args []string, stdout, stderr io.Writer) 
 			fmt.Fprintf(stderr, "specs: export-use-cases: %v\n", err)
 			return 2
 		}
+		if err := WriteUseCasesMeta(*exportPath, cfg.Replaces); err != nil {
+			fmt.Fprintf(stderr, "specs: export-use-cases meta: %v\n", err)
+			return 2
+		}
 	}
 	if *strict && len(uncovered) > 0 {
 		fmt.Fprintf(stdout, "%s  %d uncovered requirement(s): %s\n",
